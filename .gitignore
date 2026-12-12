@@ -1,0 +1,6 @@
+dist/
+manager/payload/
+manager/*.syso
+_import/
+__pycache__/
+*.pyc

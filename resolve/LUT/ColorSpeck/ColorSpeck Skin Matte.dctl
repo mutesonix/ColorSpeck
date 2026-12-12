@@ -1,0 +1,80 @@
+// ColorSpeck Skin Matte  ·  v1.0
+// ColorSpeck · by LAB. x SUNN. (Trithaset Chaimongkol)
+//
+// Same skin qualifier as "ColorSpeck Skin", but it changes nothing in the picture:
+// it puts the skin mask in the ALPHA channel so you can use it as a key and grade,
+// blur or soften with Resolve's own tools.
+//
+// Needs Resolve 19.1+ and the ResolveFX > DCTL plugin (alpha does not work from the
+// right-click LUT menu).
+//   1. Node A: ResolveFX DCTL > ColorSpeck Skin Matte. Right-click the node > Use OFX Alpha.
+//   2. Connect node A's blue key output to the key input of the node you grade with.
+//   3. Tick "Show Mask" to tune, untick when done. Blur/clean the key in the grading
+//      node (Key tab) or use the matte in a Layer/Key mixer.
+
+DEFINE_DCTL_ALPHA_MODE_STRAIGHT
+DEFINE_UI_PARAMS(showMask,   Show Mask,                DCTLUI_CHECK_BOX,    0)
+DEFINE_UI_PARAMS(centerDeg,  Skin Line Angle,          DCTLUI_SLIDER_FLOAT, 123.0, 90.0, 160.0, 0.5)
+DEFINE_UI_PARAMS(widthDeg,   Hue Width,                DCTLUI_SLIDER_FLOAT, 26.0,  2.0,  60.0,  0.5)
+DEFINE_UI_PARAMS(softDeg,    Hue Softness,             DCTLUI_SLIDER_FLOAT, 12.0,  0.5,  40.0,  0.5)
+DEFINE_UI_PARAMS(chromaMin,  Chroma Min,               DCTLUI_SLIDER_FLOAT, 0.025, 0.0,  0.3,   0.001)
+DEFINE_UI_PARAMS(chromaMax,  Chroma Max,               DCTLUI_SLIDER_FLOAT, 0.20,  0.02, 0.6,   0.001)
+DEFINE_UI_PARAMS(lumaMin,    Luma Min,                 DCTLUI_SLIDER_FLOAT, 0.08,  0.0,  1.0,   0.005)
+DEFINE_UI_PARAMS(lumaMax,    Luma Max,                 DCTLUI_SLIDER_FLOAT, 0.97,  0.0,  1.0,   0.005)
+DEFINE_UI_PARAMS(lipProtect, Protect Lips,             DCTLUI_SLIDER_FLOAT, 1.0,   0.0,  1.0,   0.01)
+DEFINE_UI_PARAMS(invert,     Invert Matte,             DCTLUI_CHECK_BOX,    0)
+
+DEFINE_UI_TOOLTIP(Show Mask, "White = what gets corrected. Tune the qualifier sliders until only skin is white.")
+DEFINE_UI_TOOLTIP(Skin Line Angle, "Centre of the skin range on the vectorscope. 123 is the standard skin tone line.")
+DEFINE_UI_TOOLTIP(Hue Width, "How far either side of the skin line still counts as skin.")
+DEFINE_UI_TOOLTIP(Chroma Min, "Raise to drop near-grey things like beige walls.")
+DEFINE_UI_TOOLTIP(Protect Lips, "Keeps lips and other saturated reds out of the mask.")
+
+#define CS_PI 3.14159265f
+
+__DEVICE__ float cs_smooth(float e0, float e1, float x)
+{
+    float t = _saturatef((x - e0) / (e1 - e0));
+    return t * t * (3.0f - 2.0f * t);
+}
+
+// signed difference a-b in degrees, wrapped to -180..180
+__DEVICE__ float cs_angdiff(float a, float b)
+{
+    float d = a - b;
+    while (d > 180.0f)  d -= 360.0f;
+    while (d < -180.0f) d += 360.0f;
+    return d;
+}
+
+__DEVICE__ float4 transform(int p_Width, int p_Height, int p_X, int p_Y, float p_R, float p_G, float p_B, float p_A)
+{
+    // Rec.709 Y'CbCr (normalised: Cb, Cr in -0.5..0.5)
+    float Y  = 0.2126f * p_R + 0.7152f * p_G + 0.0722f * p_B;
+    float Cb = (p_B - Y) / 1.8556f;
+    float Cr = (p_R - Y) / 1.5748f;
+    float chroma = _sqrtf(Cb * Cb + Cr * Cr);
+    float ang = _atan2f(Cr, Cb) * (180.0f / CS_PI);       // vectorscope angle
+    if (ang < 0.0f) ang += 360.0f;
+
+    // ---------------------------------------------------------------- mask
+    float dh    = _fabs(cs_angdiff(ang, centerDeg));
+    float mHue  = 1.0f - cs_smooth(widthDeg, widthDeg + softDeg, dh);
+    float cSoft = _fmaxf(0.004f, 0.25f * chromaMin + 0.004f);
+    float mC    = cs_smooth(chromaMin - cSoft, chromaMin + cSoft, chroma)
+                * (1.0f - cs_smooth(chromaMax, chromaMax + 0.06f, chroma));
+    float mY    = cs_smooth(lumaMin - 0.04f, lumaMin + 0.04f, Y)
+                * (1.0f - cs_smooth(lumaMax - 0.02f, lumaMax + 0.02f, Y));
+    // lips: redder than the skin line AND clearly more saturated than skin
+    float redder = cs_smooth(-6.0f, -16.0f, cs_angdiff(ang, centerDeg));
+    float lips   = redder * cs_smooth(0.11f, 0.16f, chroma);
+    float mask = mHue * mC * mY * (1.0f - lipProtect * lips);
+    mask = _saturatef(mask);
+
+    if (invert > 0) mask = 1.0f - mask;
+
+    if (showMask > 0) {
+        return make_float4(mask, mask, mask, 1.0f);
+    }
+    return make_float4(p_R, p_G, p_B, mask * p_A);
+}

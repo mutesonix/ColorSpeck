@@ -1,0 +1,485 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+Apply Grade to matching timeline clips — shared core (Python port).
+
+Same behaviour as the old Lua v1.1/v1.2: copy the CURRENT grade from the clip
+under the playhead to every matching VIDEO clip in the active timeline, via
+TimelineItem.CopyGrades(). Media, edit points, tracks and clip names are never
+touched.
+
+Why Python: the Lua host reaches the API through Resolve's scripting server, so
+Resolve() comes back empty on this install and none of the Lua builds could run.
+Python scripts launched from Workspace > Scripts get the `resolve` object
+injected directly.
+
+Not run directly — the .pyinc extension keeps it out of the Scripts menu.
+Launchers set APPLY_GRADE_MODE and exec this file in their own globals.
+"""
+
+import os
+import time
+
+MODE = globals().get("APPLY_GRADE_MODE", "media_id")
+MODE_LABELS = {
+    "clip_name": "Same Clip Name",
+    "file_name": "Same File Name",
+    "media_id": "Same Source Media",
+}
+SCRIPT_NAME = "Apply Grade — " + MODE_LABELS.get(MODE, MODE)
+
+# ---------------------------------------------------------------- settings
+SHOW_WINDOW = True            # report in a window; nothing is written to disk
+WRITE_REPORT_FILE = False     # True = also drop a .txt on the Desktop
+CLEAN_OLD_REPORTS = True      # delete report files older runs left behind
+DRY_RUN = False               # True = match and report only, copy nothing
+LIST_TARGETS = True           # list every target clip in the report
+INCLUDE_DISABLED_TRACKS = False
+INCLUDE_DISABLED_CLIPS = False
+BATCH_SIZE = 100
+
+report = []
+HEADLINE = ""
+
+
+def emit(line=""):
+    report.append(str(line))
+    try:
+        print(line)
+    except Exception:
+        pass
+
+
+def safe(obj, method, *args):
+    """Call obj.method(*args). Returns (value, error_text)."""
+    if obj is None:
+        return None, None
+    try:
+        handle = getattr(obj, method)
+    except Exception as exc:
+        return None, "%s missing: %s" % (method, exc)
+    try:
+        return handle(*args), None
+    except Exception as exc:
+        return None, "%s raised: %s" % (method, exc)
+
+
+def get_resolve():
+    injected = globals().get("resolve")
+    if injected:
+        return injected, "injected global"
+    try:
+        import DaVinciResolveScript as dvr
+        obj = dvr.scriptapp("Resolve")
+        if obj:
+            return obj, "DaVinciResolveScript"
+    except Exception as exc:
+        return None, "DaVinciResolveScript failed: %s" % exc
+    return None, "no Resolve object available"
+
+
+# ---------------------------------------------------------------- matching
+def text(value):
+    return str(value).strip() if value is not None else ""
+
+
+def normalize(value):
+    return text(value).replace("/", "\\").lower()
+
+
+def basename(path):
+    path = text(path)
+    if not path:
+        return ""
+    return path.replace("/", "\\").split("\\")[-1]
+
+
+def clip_property(media_pool_item, key):
+    if media_pool_item is None:
+        return ""
+    props, _error = safe(media_pool_item, "GetClipProperty")
+    if isinstance(props, dict) and props.get(key) is not None:
+        return text(props[key])
+    value, _error = safe(media_pool_item, "GetClipProperty", key)
+    return text(value)
+
+
+def source_file_path(media_pool_item):
+    path = clip_property(media_pool_item, "File Path")
+    if not path:
+        # Some imported or generated clips expose the label differently.
+        path = clip_property(media_pool_item, "FilePath")
+    return path
+
+
+def match_key(item):
+    """Returns (key, human_label). An empty key means 'cannot match this item'."""
+    media_pool_item, _error = safe(item, "GetMediaPoolItem")
+
+    if MODE == "media_id":
+        media_id, _error = safe(media_pool_item, "GetMediaId")
+        media_id = text(media_id)
+        if media_id:
+            return "MEDIA_ID|" + normalize(media_id), media_id
+        return "", ""
+
+    media_name, _error = safe(media_pool_item, "GetName")
+    media_name = text(media_name)
+    item_name, _error = safe(item, "GetName")
+    item_name = text(item_name)
+
+    if MODE == "file_name":
+        file_name = basename(source_file_path(media_pool_item)) or media_name or item_name
+        if file_name:
+            return "FILE_NAME|" + normalize(file_name), file_name
+        return "", ""
+
+    if MODE == "clip_name":
+        clip_name = media_name or item_name
+        if clip_name:
+            return "CLIP_NAME|" + normalize(clip_name), clip_name
+        return "", ""
+
+    return "", ""
+
+
+def describe(item, track):
+    name, _error = safe(item, "GetName")
+    start, _error = safe(item, "GetStart")
+    end, _error = safe(item, "GetEnd")
+    return "V%-2d | F %s-%s | %s" % (track, start, end, text(name) or "(unnamed)")
+
+
+# ---------------------------------------------------------------- reporting
+def writable(folder):
+    if not folder:
+        return False
+    try:
+        if not os.path.isdir(folder):
+            return False
+        probe = os.path.join(folder, "_resolve_write_test.tmp")
+        with open(probe, "w") as handle:
+            handle.write("ok")
+        os.remove(probe)
+        return True
+    except Exception:
+        return False
+
+
+def desktop_candidates():
+    folders = []
+    profile = os.environ.get("USERPROFILE")
+    onedrive = os.environ.get("OneDrive")
+    home = os.path.expanduser("~")
+    if profile:
+        folders += [os.path.join(profile, "Desktop"),
+                    os.path.join(profile, "OneDrive", "Desktop"), profile]
+    if onedrive:
+        folders.append(os.path.join(onedrive, "Desktop"))
+    folders += [os.path.join(home, "Desktop"), home,
+                os.environ.get("TEMP") or os.environ.get("TMPDIR") or "."]
+    seen = []
+    for folder in folders:
+        if folder and folder not in seen and os.path.isdir(folder):
+            seen.append(folder)
+    return seen
+
+
+def clean_old_reports():
+    """Remove only files this tool set created: exact prefixes, nothing else."""
+    if not CLEAN_OLD_REPORTS:
+        return 0
+    import glob as _glob
+    patterns = ("Resolve_Grade_Copy__*.txt", "Resolve_Speed_Report_*.txt",
+                "Resolve_Hello_Test.txt")
+    removed = 0
+    for folder in desktop_candidates():
+        for pattern in patterns:
+            for path in _glob.glob(os.path.join(folder, pattern)):
+                try:
+                    os.remove(path)
+                    removed += 1
+                except Exception:
+                    pass
+    return removed
+
+
+def write_report_file():
+    if not WRITE_REPORT_FILE:
+        return None
+    for folder in desktop_candidates():
+        if not writable(folder):
+            continue
+        path = os.path.join(folder, "Resolve_Grade_Copy__%s.txt"
+                            % time.strftime("%Y%m%d_%H%M%S"))
+        try:
+            with open(path, "w", encoding="utf-8-sig", newline="\r\n") as handle:
+                handle.write("\n".join(report))
+            return path
+        except Exception:
+            continue
+    return None
+
+
+def show_report():
+    path = write_report_file()
+    if path:
+        emit("Report file: %s" % path)
+
+    if not SHOW_WINDOW:
+        return
+
+    fusion_obj = globals().get("fusion")
+    bmd_obj = globals().get("bmd")
+    if fusion_obj is None or bmd_obj is None:
+        print("%s: no UI host available, the report above is in the Console "
+              "(Workspace > Console)." % SCRIPT_NAME)
+        return
+
+    try:
+        ui = fusion_obj.UIManager
+        dispatcher = bmd_obj.UIDispatcher(ui)
+        mono = ui.Font({"Family": "Consolas", "PixelSize": 12})
+        window = dispatcher.AddWindow(
+            {
+                "ID": "GradeReportWindow",
+                "WindowTitle": "%s — report" % SCRIPT_NAME,
+                "Geometry": [220, 130, 880, 600],
+                "Spacing": 0,
+                "Margin": 0,
+                "StyleSheet": "QWidget { background-color: #1b1b1d; color: #d9d9de; }"
+                              "QTextEdit { background-color: #232327; border: 1px solid #3a3a42; }"
+                              "QPushButton { background-color: #232327; border: 1px solid #3a3a42;"
+                              " border-radius: 2px; padding: 5px 10px; }"
+                              "QPushButton:hover { border: 1px solid #e0a03c; }",
+            },
+            [
+                ui.VGroup(
+                    {"Spacing": 10, "Margin": 14},
+                    [
+                        ui.TextEdit({"ID": "reportBox", "PlainText": "\n".join(report),
+                                     "ReadOnly": True, "Font": mono}),
+                        ui.HGroup(
+                            {"Spacing": 8, "MaximumSize": [16777215, 34]},
+                            [
+                                ui.Label({"Text": HEADLINE, "StyleSheet": "color: #8b8b94;"}),
+                                ui.HGap(0, 1),
+                                ui.Button({"ID": "closeButton", "Text": "Close",
+                                           "MinimumSize": [90, 30], "MaximumSize": [90, 30]}),
+                            ],
+                        ),
+                    ],
+                )
+            ],
+        )
+
+        def on_close(event):
+            dispatcher.ExitLoop()
+
+        window.On.GradeReportWindow.Close = on_close
+        window.On.closeButton.Clicked = on_close
+        window.Show()
+        dispatcher.RunLoop()
+        window.Hide()
+    except Exception as exc:
+        print("%s: could not open the report window (%s). The report is in the Console."
+              % (SCRIPT_NAME, exc))
+
+
+# ---------------------------------------------------------------- main
+def main():
+    global HEADLINE
+    emit("=" * 76)
+    emit("%s (Python)" % SCRIPT_NAME)
+    emit("Run at: " + time.strftime("%Y-%m-%d %H:%M:%S"))
+
+    resolve_obj, how = get_resolve()
+    emit("Resolve object: %s (%s)" % (bool(resolve_obj), how))
+    if not resolve_obj:
+        emit("Run this from Workspace > Scripts inside Resolve.")
+        return
+
+    manager, _error = safe(resolve_obj, "GetProjectManager")
+    project, _error = safe(manager, "GetCurrentProject")
+    if not project:
+        emit("No open project.")
+        return
+
+    timeline, _error = safe(project, "GetCurrentTimeline")
+    if not timeline:
+        emit("No active timeline. Open the target timeline and run again.")
+        return
+
+    source_item, error = safe(timeline, "GetCurrentVideoItem")
+    if not source_item:
+        emit("No clip at the playhead. Park on the graded source clip — the Color page is")
+        emit("the reliable place — then run again.")
+        if error:
+            emit("(%s)" % error)
+        return
+
+    source_key, source_label = match_key(source_item)
+    if not source_key:
+        emit("Cannot build a match key from the source clip in %s mode." % MODE)
+        emit("Generators, titles, compound clips and Fusion comps have no source media.")
+        return
+
+    project_name, _error = safe(project, "GetName")
+    timeline_name, _error = safe(timeline, "GetName")
+    source_uid, _error = safe(source_item, "GetUniqueId")
+    source_uid = text(source_uid)
+
+    emit("Project: %s" % text(project_name))
+    emit("Timeline: %s" % text(timeline_name))
+    emit("Source: %s" % describe(source_item, 0))
+    emit("Match mode: %s | key: %s" % (MODE, source_label))
+    emit("=" * 76)
+
+    api_errors = set()
+
+    def note(err):
+        if err:
+            api_errors.add(err)
+
+    count_value, error = safe(timeline, "GetTrackCount", "video")
+    note(error)
+    try:
+        track_count = int(count_value)
+    except Exception:
+        track_count = 0
+    if track_count == 0:
+        emit("GetTrackCount returned 0, so no clip can be read.")
+        return
+
+    targets = []
+    descriptions = []
+    scanned = 0
+    skipped_disabled = 0
+    skipped_no_key = 0
+
+    for track in range(1, track_count + 1):
+        enabled, error = safe(timeline, "GetIsTrackEnabled", "video", track)
+        note(error)
+        items, error = safe(timeline, "GetItemListInTrack", "video", track)
+        note(error)
+        items = items or []
+
+        if not INCLUDE_DISABLED_TRACKS and enabled is False:
+            skipped_disabled += len(items)
+            continue
+
+        for item in items:
+            scanned += 1
+            clip_enabled, error = safe(item, "GetClipEnabled")
+            note(error)
+            if not INCLUDE_DISABLED_CLIPS and clip_enabled is False:
+                skipped_disabled += 1
+                continue
+
+            item_uid, error = safe(item, "GetUniqueId")
+            note(error)
+            item_uid = text(item_uid)
+            if item_uid and item_uid == source_uid:
+                continue
+
+            key, _label = match_key(item)
+            if not key:
+                skipped_no_key += 1
+            elif key == source_key:
+                targets.append(item)
+                descriptions.append(describe(item, track))
+
+    emit("Video items scanned: %d" % scanned)
+    emit("Matching targets (source excluded): %d" % len(targets))
+    emit("Skipped disabled items/tracks: %d" % skipped_disabled)
+    emit("Skipped items with no usable key: %d" % skipped_no_key)
+
+    if not targets:
+        emit("")
+        emit("No other matching clip was found. No grade was changed.")
+        HEADLINE = "no match, nothing changed"
+        return
+
+    if DRY_RUN:
+        emit("")
+        emit("DRY RUN — no grade was copied.")
+        HEADLINE = "%d match(es), dry run" % len(targets)
+    else:
+        applied = 0
+        failed = []
+        # Batches for speed. If a batch fails, retry each target on its own so
+        # the report names the item Resolve refused.
+        for start in range(0, len(targets), BATCH_SIZE):
+            batch = targets[start:start + BATCH_SIZE]
+            batch_descriptions = descriptions[start:start + BATCH_SIZE]
+            ok, error = safe(source_item, "CopyGrades", batch)
+            note(error)
+            if ok:
+                applied += len(batch)
+                continue
+            for index, target in enumerate(batch):
+                ok, error = safe(source_item, "CopyGrades", [target])
+                note(error)
+                if ok:
+                    applied += 1
+                else:
+                    failed.append(batch_descriptions[index])
+
+        emit("")
+        emit("APPLY RESULT")
+        emit("-" * 76)
+        emit("Grades copied: %d" % applied)
+        emit("Failed targets: %d" % len(failed))
+        HEADLINE = "grade copied to %d clip(s)" % applied
+
+        if failed:
+            emit("")
+            emit("FAILED TARGETS")
+            emit("-" * 76)
+            for line in failed[:40]:
+                emit("- " + line)
+
+    if LIST_TARGETS:
+        emit("")
+        emit("TARGET CLIPS")
+        emit("-" * 76)
+        for line in descriptions[:200]:
+            emit("- " + line)
+        if len(descriptions) > 200:
+            emit("  ... and %d more" % (len(descriptions) - 200))
+
+    if api_errors:
+        emit("")
+        emit("API ERRORS SEEN (unique)")
+        emit("-" * 76)
+        for line in sorted(api_errors):
+            emit("- " + line)
+
+    emit("")
+    emit("NOTES")
+    emit("-" * 76)
+    emit("The grade is copied into the active version of each target. There is no live link:")
+    emit("later edits to the source do not propagate.")
+    emit("Copying over an established grade overwrites it. Add a Color Version on the targets")
+    emit("first if you need a way back.")
+
+
+try:
+    main()
+except Exception as error:
+    import traceback
+    emit("")
+    emit("!" * 76)
+    emit("SCRIPT FAILED: %s" % error)
+    emit(traceback.format_exc())
+    emit("!" * 76)
+    HEADLINE = "failed"
+
+removed = clean_old_reports()
+if removed:
+    emit("")
+    emit("Cleaned up %d leftover report file(s) from earlier runs." % removed)
+
+emit("")
+emit("=" * 76)
+show_report()

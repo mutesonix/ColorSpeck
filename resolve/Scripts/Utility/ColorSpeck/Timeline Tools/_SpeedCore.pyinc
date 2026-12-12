@@ -1,0 +1,562 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+Speed clip detection core — shared by the two launchers next to this file.
+
+This is the Python port. The Lua build of this tool cannot connect on every
+install: the Lua host reaches the API through Resolve's scripting server, so
+Resolve() comes back empty when "External scripting using" is set to None.
+Python scripts launched from Workspace > Scripts get the `resolve` object
+injected directly, which is why this path works regardless of that setting.
+
+Not run directly — the .pyinc extension keeps it out of the Scripts menu.
+Launchers set SPEED_MODE to "mark" or "clear" and exec this in their globals.
+"""
+
+import os
+import time
+
+MODE = globals().get("SPEED_MODE", "mark")
+SCRIPT_NAME = "Clear Speed Marks" if MODE == "clear" else "Mark Speed Clips"
+
+# ---------------------------------------------------------------- settings
+SHOW_WINDOW = True          # show the report in a window (no file is written)
+WRITE_REPORT_FILE = False   # True = also drop a .txt next to the Desktop
+CLEAN_OLD_REPORTS = True    # delete report files older runs left on the Desktop
+DEBUG = True                # include the raw per-clip API values
+DEBUG_LIMIT = 60
+
+ADD_TIMELINE_MARKERS = True  # markers on the timeline ruler — the main output
+MARKER_COLOUR = "Red"
+MARKER_TAG = "SPEEDMARK"     # custom data, so cleanup only removes ours
+
+# Clip flags are off: they touch the clips themselves and clutter the timeline.
+# Set FLAG_SPEED = "Red" if you ever want the Color page flag filter back.
+FLAG_SPEED = ""              # flag colour for retimed clips ("" = don't flag)
+FLAG_NORMAL = ""             # flag colour for 100% clips ("" = don't flag)
+
+# A clip counts as retimed only when the mismatch clears BOTH thresholds. The
+# frame floor is what matters: Resolve's source in/out can sit a frame off on a
+# clip that plays at 100%, and a 1-frame error on a 24-frame clip reads as 104%,
+# which would mark most of a fast-cut timeline. Trade-off: a real retime smaller
+# than ~1.5 frames of drift on a short clip is missed.
+SPEED_TOLERANCE = 0.01       # 1% of the clip length
+FRAME_TOLERANCE = 1.5        # frames
+CONFORM_AWARE = True         # 60p in a 24p timeline counts as 100%
+CONFORM_RATIOS = (1.0, 1.25, 2.0, 2.4, 2.5, 4.0, 5.0, 8.0, 10.0)
+INCLUDE_DISABLED_TRACKS = False
+INCLUDE_DISABLED_CLIPS = True
+
+report = []
+HEADLINE = ""
+
+
+def emit(line=""):
+    report.append(str(line))
+    try:
+        print(line)
+    except Exception:
+        pass
+
+
+def safe(obj, method, *args):
+    """Call obj.method(*args). Returns (value, error_text)."""
+    if obj is None:
+        return None, None
+    try:
+        handle = getattr(obj, method)
+    except Exception as exc:
+        return None, "%s missing: %s" % (method, exc)
+    try:
+        return handle(*args), None
+    except Exception as exc:
+        return None, "%s raised: %s" % (method, exc)
+
+
+def get_resolve():
+    injected = globals().get("resolve")
+    if injected:
+        return injected, "injected global"
+    try:
+        import DaVinciResolveScript as dvr
+        obj = dvr.scriptapp("Resolve")
+        if obj:
+            return obj, "DaVinciResolveScript"
+    except Exception as exc:
+        return None, "DaVinciResolveScript failed: %s" % exc
+    return None, "no Resolve object available"
+
+
+def writable(folder):
+    if not folder:
+        return False
+    try:
+        if not os.path.isdir(folder):
+            return False
+        probe = os.path.join(folder, "_resolve_write_test.tmp")
+        with open(probe, "w") as handle:
+            handle.write("ok")
+        os.remove(probe)
+        return True
+    except Exception:
+        return False
+
+
+def desktop_candidates():
+    """Every folder an older build of this script could have written to."""
+    folders = []
+    profile = os.environ.get("USERPROFILE")
+    onedrive = os.environ.get("OneDrive")
+    home = os.path.expanduser("~")
+    if profile:
+        folders += [os.path.join(profile, "Desktop"),
+                    os.path.join(profile, "OneDrive", "Desktop"), profile]
+    if onedrive:
+        folders.append(os.path.join(onedrive, "Desktop"))
+    folders += [os.path.join(home, "Desktop"), home,
+                os.environ.get("TEMP") or os.environ.get("TMPDIR") or "."]
+    seen = []
+    for folder in folders:
+        if folder and folder not in seen and os.path.isdir(folder):
+            seen.append(folder)
+    return seen
+
+
+def clean_old_reports():
+    """Remove only the files this tool created: exact prefixes, nothing else."""
+    if not CLEAN_OLD_REPORTS:
+        return 0
+    import glob as _glob
+    patterns = ("Resolve_Speed_Report_*.txt", "Resolve_Hello_Test.txt",
+                "Resolve_Grade_Copy__*.txt")
+    removed = 0
+    for folder in desktop_candidates():
+        for pattern in patterns:
+            for path in _glob.glob(os.path.join(folder, pattern)):
+                try:
+                    os.remove(path)
+                    removed += 1
+                except Exception:
+                    pass
+    return removed
+
+
+def write_report_file():
+    if not WRITE_REPORT_FILE:
+        return None
+    for folder in desktop_candidates():
+        if not writable(folder):
+            continue
+        path = os.path.join(folder, "Resolve_Speed_Report_%s.txt"
+                            % time.strftime("%Y%m%d_%H%M%S"))
+        try:
+            with open(path, "w", encoding="utf-8-sig", newline="\r\n") as handle:
+                handle.write("\n".join(report))
+            return path
+        except Exception:
+            continue
+    return None
+
+
+def show_report():
+    """Report in a window. Falls back to the Console if the UI is unavailable."""
+    text = "\n".join(report)
+    path = write_report_file()
+    if path:
+        emit("Report file: %s" % path)
+        text = "\n".join(report)
+
+    if not SHOW_WINDOW:
+        return
+
+    fusion_obj = globals().get("fusion")
+    bmd_obj = globals().get("bmd")
+    if fusion_obj is None or bmd_obj is None:
+        print("%s: no UI host available, the report above is in the Console "
+              "(Workspace > Console)." % SCRIPT_NAME)
+        return
+
+    try:
+        ui = fusion_obj.UIManager
+        dispatcher = bmd_obj.UIDispatcher(ui)
+        mono = ui.Font({"Family": "Consolas", "PixelSize": 12})
+        window = dispatcher.AddWindow(
+            {
+                "ID": "SpeedReportWindow",
+                "WindowTitle": "%s — report" % SCRIPT_NAME,
+                "Geometry": [220, 130, 900, 640],
+                "Spacing": 0,
+                "Margin": 0,
+                "StyleSheet": "QWidget { background-color: #1b1b1d; color: #d9d9de; }"
+                              "QTextEdit { background-color: #232327; border: 1px solid #3a3a42; }"
+                              "QPushButton { background-color: #232327; border: 1px solid #3a3a42;"
+                              " border-radius: 2px; padding: 5px 10px; }"
+                              "QPushButton:hover { border: 1px solid #e0a03c; }",
+            },
+            [
+                ui.VGroup(
+                    {"Spacing": 10, "Margin": 14},
+                    [
+                        ui.TextEdit({"ID": "reportBox", "PlainText": text,
+                                     "ReadOnly": True, "Font": mono}),
+                        ui.HGroup(
+                            {"Spacing": 8, "MaximumSize": [16777215, 34]},
+                            [
+                                ui.Label({"ID": "hintLabel", "Text": HEADLINE,
+                                          "StyleSheet": "color: #8b8b94;"}),
+                                ui.HGap(0, 1),
+                                ui.Button({"ID": "closeButton", "Text": "Close",
+                                           "MinimumSize": [90, 30],
+                                           "MaximumSize": [90, 30]}),
+                            ],
+                        ),
+                    ],
+                )
+            ],
+        )
+
+        def on_close(event):
+            dispatcher.ExitLoop()
+
+        window.On.SpeedReportWindow.Close = on_close
+        window.On.closeButton.Clicked = on_close
+        window.Show()
+        dispatcher.RunLoop()
+        window.Hide()
+    except Exception as exc:
+        print("%s: could not open the report window (%s). The report is in the Console."
+              % (SCRIPT_NAME, exc))
+
+
+def to_rate(value):
+    """Positive only: frame rates, where 0 means unknown."""
+    try:
+        number = float(str(value).split()[0].replace(",", "."))
+    except Exception:
+        return None
+    return number if number > 0 else None
+
+
+def to_frame(value):
+    """Allows 0, which is a legitimate frame number."""
+    try:
+        return int(float(value))
+    except Exception:
+        return None
+
+
+def clip_property(media_pool_item, key):
+    if media_pool_item is None:
+        return ""
+    props, _error = safe(media_pool_item, "GetClipProperty")
+    if isinstance(props, dict) and props.get(key) is not None:
+        return str(props[key]).strip()
+    value, _error = safe(media_pool_item, "GetClipProperty", key)
+    return str(value).strip() if value else ""
+
+
+def main():
+    emit("=" * 78)
+    emit("%s (Python) v1.0" % SCRIPT_NAME)
+    emit("Run at: " + time.strftime("%Y-%m-%d %H:%M:%S"))
+
+    resolve_obj, how = get_resolve()
+    emit("Resolve object: %s (%s)" % (bool(resolve_obj), how))
+    if not resolve_obj:
+        emit("Run this from Workspace > Scripts inside Resolve.")
+        return
+
+    manager, _error = safe(resolve_obj, "GetProjectManager")
+    project, _error = safe(manager, "GetCurrentProject")
+    if not project:
+        emit("No open project.")
+        return
+
+    timeline, _error = safe(project, "GetCurrentTimeline")
+    if not timeline:
+        emit("No active timeline. Open it on the Edit page and run again.")
+        return
+
+    fps_setting, _error = safe(project, "GetSetting", "timelineFrameRate")
+    timeline_fps = to_rate(fps_setting)
+    start_value, _error = safe(timeline, "GetStartFrame")
+    timeline_start = to_frame(start_value) or 0
+    count_value, _error = safe(timeline, "GetTrackCount", "video")
+    track_count = to_frame(count_value) or 0
+
+    project_name, _error = safe(project, "GetName")
+    timeline_name, _error = safe(timeline, "GetName")
+    emit("Project: %s" % project_name)
+    emit("Timeline: %s | %s fps | %d video track(s) | start frame %d"
+         % (timeline_name, timeline_fps, track_count, timeline_start))
+    emit("=" * 78)
+
+    if track_count == 0:
+        emit("GetTrackCount returned 0, so no clip can be read.")
+        return
+
+    api_errors = set()
+
+    def note(error):
+        if error:
+            api_errors.add(error)
+
+    # ------------------------------------------------------------ clear mode
+    if MODE == "clear":
+        cleared_flags = 0
+        for track in range(1, track_count + 1):
+            items, error = safe(timeline, "GetItemListInTrack", "video", track)
+            note(error)
+            for item in items or []:
+                flags, error = safe(item, "GetFlagList")
+                note(error)
+                for flag in flags or []:
+                    # clears the colours older runs used, even if flagging is now off
+                    if flag in ("Red", "Green"):
+                        ok, error = safe(item, "ClearFlags", flag)
+                        note(error)
+                        if ok:
+                            cleared_flags += 1
+
+        cleared_markers = 0
+        for _ in range(5000):
+            ok, error = safe(timeline, "DeleteMarkerByCustomData", MARKER_TAG)
+            note(error)
+            if ok:
+                cleared_markers += 1
+            else:
+                break
+
+        emit("Removed %d flag(s) and %d marker(s)." % (cleared_flags, cleared_markers))
+        if api_errors:
+            emit("")
+            emit("API ERRORS SEEN")
+            for line in sorted(api_errors):
+                emit("- " + line)
+        return
+
+    # ------------------------------------------------------------ scan
+    speed_items = []
+    normal_items = []
+    unreadable = []
+    scanned = 0
+    dumped = 0
+    drift_counts = {}
+
+    if DEBUG:
+        emit("")
+        emit("RAW API VALUES PER CLIP")
+        emit("-" * 78)
+
+    for track in range(1, track_count + 1):
+        enabled, error = safe(timeline, "GetIsTrackEnabled", "video", track)
+        note(error)
+        if not INCLUDE_DISABLED_TRACKS and enabled is False:
+            emit("  V%d: track disabled, skipped" % track)
+            continue
+
+        items, error = safe(timeline, "GetItemListInTrack", "video", track)
+        note(error)
+        if not items:
+            emit("  V%d: no items (returned %s)" % (track, type(items).__name__))
+            continue
+        emit("  V%d: %d item(s)" % (track, len(items)))
+
+        for item in items:
+            clip_enabled, error = safe(item, "GetClipEnabled")
+            if not INCLUDE_DISABLED_CLIPS and clip_enabled is False:
+                continue
+            scanned += 1
+
+            name, error = safe(item, "GetName")
+            note(error)
+            name = (name or "(unnamed)").strip() or "(unnamed)"
+
+            duration_raw, duration_error = safe(item, "GetDuration")
+            start_raw, start_error = safe(item, "GetSourceStartFrame")
+            end_raw, end_error = safe(item, "GetSourceEndFrame")
+            note(duration_error)
+            note(start_error)
+            note(end_error)
+
+            media_pool_item, error = safe(item, "GetMediaPoolItem")
+            note(error)
+            source_fps = to_rate(clip_property(media_pool_item, "FPS"))
+
+            duration = to_rate(duration_raw)
+            source_start = to_frame(start_raw)
+            source_end = to_frame(end_raw)
+
+            if DEBUG and dumped < DEBUG_LIMIT:
+                dumped += 1
+                emit("    %-26s dur=%s src=%s..%s srcfps=%s mpi=%s"
+                     % (name[:26], duration_raw, start_raw, end_raw,
+                        source_fps, "yes" if media_pool_item else "no"))
+
+            if duration is None or source_start is None or source_end is None:
+                unreadable.append("V%d %s (dur=%s src=%s..%s)"
+                                  % (track, name, duration_raw, start_raw, end_raw))
+                continue
+
+            reversed_clip = source_end < source_start
+            source_length = abs(source_end - source_start) + 1
+            raw = source_length / duration
+
+            conform = 1.0
+            if CONFORM_AWARE and timeline_fps and source_fps:
+                ratio = source_fps / timeline_fps
+                for candidate in CONFORM_RATIOS:
+                    if abs(ratio - candidate) < 0.02:
+                        conform = candidate
+                        break
+
+            speed = raw / conform
+            expected = duration * conform
+            drift = abs(source_length - expected)   # in source frames
+
+            kind = "retime"
+            if source_length <= 1 and duration > 1:
+                speed = 0.0
+                kind = "freeze"
+            elif reversed_clip:
+                speed = -speed
+                kind = "reverse"
+
+            entry = {"item": item, "track": track, "speed": speed, "kind": kind,
+                     "name": name, "drift": drift}
+            retimed = kind != "retime" or (drift > FRAME_TOLERANCE
+                                           and drift > expected * SPEED_TOLERANCE)
+            if retimed:
+                speed_items.append(entry)
+            else:
+                entry["kind"] = "normal"
+                normal_items.append(entry)
+                drift_counts[int(round(drift))] = drift_counts.get(int(round(drift)), 0) + 1
+
+    # ------------------------------------------------------------ mark
+    flagged = 0
+    flag_refused = 0
+    markers = 0
+    used_frames = set()
+
+    for entry in speed_items:
+        if FLAG_SPEED:
+            ok, error = safe(entry["item"], "AddFlag", FLAG_SPEED)
+            note(error)
+            if ok:
+                flagged += 1
+            else:
+                flag_refused += 1
+
+        if not ADD_TIMELINE_MARKERS:
+            continue
+        start_value, error = safe(entry["item"], "GetStart")
+        note(error)
+        start_frame = to_frame(start_value)
+        if start_frame is None:
+            continue
+        base = start_frame - timeline_start
+        speed_text = "FREEZE" if entry["kind"] == "freeze" else "%.1f%%" % (entry["speed"] * 100)
+        for offset in range(13):
+            candidate = base + offset
+            if candidate in used_frames:
+                continue
+            added, error = safe(timeline, "AddMarker", candidate, MARKER_COLOUR, "SPEED",
+                                "Speed %s (V%d)" % (speed_text, entry["track"]), 1, MARKER_TAG)
+            note(error)
+            if added:
+                used_frames.add(candidate)
+                markers += 1
+                break
+
+    normal_flagged = 0
+    if FLAG_NORMAL:
+        for entry in normal_items:
+            ok, error = safe(entry["item"], "AddFlag", FLAG_NORMAL)
+            note(error)
+            if ok:
+                normal_flagged += 1
+
+    # ------------------------------------------------------------ result
+    emit("")
+    emit("RESULT")
+    emit("-" * 78)
+    emit("Scanned %d video item(s)" % scanned)
+    emit("Retimed: %d | 100%%: %d | Not measurable: %d"
+         % (len(speed_items), len(normal_items), len(unreadable)))
+    emit("Timeline markers added: %d (colour %s)" % (markers, MARKER_COLOUR))
+    global HEADLINE
+    HEADLINE = ("%d retimed clip(s) marked, %d clip(s) at 100%%"
+                % (len(speed_items), len(normal_items)))
+    if FLAG_SPEED:
+        emit("Clip flags %s: %d added, %d refused" % (FLAG_SPEED, flagged, flag_refused))
+    if FLAG_NORMAL:
+        emit("Clip flags %s on 100%% clips: %d added" % (FLAG_NORMAL, normal_flagged))
+    if not FLAG_SPEED and not FLAG_NORMAL:
+        emit("Clip flags: off, nothing was written onto the clips themselves")
+    if drift_counts:
+        spread = ", ".join("%d frame: %d clip(s)" % (key, drift_counts[key])
+                           for key in sorted(drift_counts)[:5])
+        emit("Drift on the 100%% clips — %s" % spread)
+        emit("(all-zero means source in/out line up exactly; a pile at 1 frame means")
+        emit(" Resolve reports an exclusive end frame, which the frame floor absorbs)")
+
+    if speed_items:
+        emit("")
+        emit("RETIMED CLIPS")
+        emit("-" * 78)
+        for entry in speed_items:
+            label = "FREEZE" if entry["kind"] == "freeze" else "%.1f%%" % (entry["speed"] * 100)
+            start_value, _error = safe(entry["item"], "GetStart")
+            end_value, _error = safe(entry["item"], "GetEnd")
+            emit("- V%-2d | %-9s | drift %-6.1f | F %s-%s | %s"
+                 % (entry["track"], label, entry["drift"], start_value, end_value,
+                    entry["name"]))
+
+    if unreadable:
+        emit("")
+        emit("NOT MEASURABLE")
+        emit("Titles, generators, adjustment clips and Fusion comps land here normally.")
+        emit("If EVERY clip is here with src=None, this build has no GetSourceStartFrame().")
+        emit("-" * 78)
+        for line in unreadable[:30]:
+            emit("- " + line)
+        if len(unreadable) > 30:
+            emit("  ... and %d more" % (len(unreadable) - 30))
+
+    if api_errors:
+        emit("")
+        emit("API ERRORS SEEN (unique)")
+        emit("-" * 78)
+        for line in sorted(api_errors):
+            emit("- " + line)
+
+    emit("")
+    emit("NEXT")
+    emit("-" * 78)
+    emit("The markers sit on the timeline ruler. Shift+Up / Shift+Down jumps between them,")
+    emit("and the Edit Index panel (Index > Markers) lists them all with the speed in the note.")
+    if FLAG_SPEED:
+        emit("Color page > Clips filter > Flag > %s also isolates them." % FLAG_SPEED)
+    emit("A speed ramp averaging exactly 100% cannot be detected: the API exposes no retime")
+    emit("curve, so this compares source frames used against timeline duration.")
+
+
+try:
+    main()
+except Exception as error:
+    import traceback
+    emit("")
+    emit("!" * 78)
+    emit("SCRIPT FAILED: %s" % error)
+    emit(traceback.format_exc())
+    emit("!" * 78)
+
+removed = clean_old_reports()
+if removed:
+    emit("")
+    emit("Cleaned up %d leftover report file(s) from earlier runs." % removed)
+
+emit("")
+emit("=" * 78)
+show_report()

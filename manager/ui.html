@@ -1,0 +1,461 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>ColorSpeck</title>
+<style>
+@font-face { font-family: "Doto"; src: url(data:font/woff2;base64,{{FONT}}) format("woff2"); font-weight: 100 900; }
+{{FONTSCSS}}
+:root {
+  --bg: #000; --panel: #0a0a0a; --card: #121212; --card2: #1a1a1a; --line: #222; --line2: #2e2e2e;
+  --fg: #f4f4f4; --mute: #8b8b8b; --dim: #4a4a4a; --red: #d71921;
+  --ease: cubic-bezier(.32,.72,0,1); --spring: cubic-bezier(.34,1.36,.64,1);
+  --dot: "Doto", ui-monospace, monospace;
+  --mono: "Cascadia Mono", ui-monospace, Consolas, monospace;
+  --sans: "CSSans", "CSThai", -apple-system, "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif;
+}
+* { box-sizing: border-box; }
+html, body { margin: 0; height: 100%; }
+body { background: var(--bg); color: var(--fg); font: 14px/1.5 var(--sans); overflow: hidden; user-select: none; -webkit-font-smoothing: antialiased; cursor: default; }
+button { font: inherit; color: inherit; background: none; border: 0; padding: 0; cursor: pointer; }
+.app { display: grid; grid-template-columns: 290px 1fr; height: 100vh; }
+
+/* ---------- rail ---------- */
+.rail { position: relative; padding: 34px 30px 26px; display: flex; flex-direction: column; overflow: hidden; }
+.rail::before { content: ""; position: absolute; inset: 0; background-image: radial-gradient(circle, rgba(255,255,255,.07) 1px, transparent 1.3px); background-size: 12px 12px; mask-image: linear-gradient(180deg, transparent 0%, #000 55%, #000 100%); pointer-events: none; }
+#logo { width: 196px; height: auto; display: block; margin-left: -4px; }
+#logo circle { transform-box: fill-box; transform-origin: center; transform: scale(0); animation: pop .5s var(--spring) forwards; animation-delay: calc(var(--i) * 14ms + 120ms); }
+#logo circle.red { animation: pop .5s var(--spring) forwards, beat 2.4s ease-in-out 1.4s infinite; animation-delay: calc(var(--i) * 14ms + 120ms), 1.4s; }
+@keyframes pop { to { transform: scale(1); } }
+@keyframes beat { 0%, 100% { transform: scale(1); } 12% { transform: scale(1.35); } 24% { transform: scale(1); } }
+.tag { margin-top: 18px; color: var(--mute); font-size: 13px; max-width: 200px; }
+.nav { margin-top: 34px; display: flex; flex-direction: column; gap: 14px; position: relative; z-index: 1; }
+.nav div { display: flex; align-items: center; gap: 12px; color: var(--dim); transition: color .4s var(--ease); font-size: 13px; }
+.nav b { font: 800 14px/1 var(--dot); letter-spacing: .06em; width: 22px; }
+.nav i { width: 6px; height: 6px; border-radius: 50%; background: var(--line2); transition: background .4s, transform .4s var(--spring); }
+.nav div.on { color: var(--fg); }
+.nav div.on i { background: var(--red); transform: scale(1.3); }
+.nav div.ok { color: var(--mute); }
+.nav div.ok i { background: var(--fg); }
+.credit { margin-top: auto; position: relative; z-index: 1; color: var(--dim); font-size: 11.5px; line-height: 1.5; }
+.credit b { color: var(--mute); font-weight: 600; letter-spacing: .02em; }
+.credit .marks { display: flex; align-items: center; gap: 10px; margin: 2px 0 10px; }
+.credit .marks i { font-style: normal; color: var(--dim); font-size: 12px; }
+.credit .lab { height: 16px; width: auto; display: block; }
+.credit .sunn { display: block; width: 30px; height: 30px; }
+.credit .v { font: 600 10px var(--mono); letter-spacing: .14em; color: var(--dim); display: block; margin-bottom: 4px; }
+
+/* ---------- stage ---------- */
+.stage { position: relative; background: var(--panel); border-left: 1px solid #141414; overflow: hidden; }
+.screen { position: absolute; inset: 0; padding: 40px 44px 30px; display: flex; flex-direction: column;
+  opacity: 0; transform: translateX(28px); filter: blur(4px); pointer-events: none;
+  transition: opacity .5s var(--ease), transform .6s var(--ease), filter .5s var(--ease); }
+.screen.on { opacity: 1; transform: none; filter: none; pointer-events: auto; }
+.screen.past { transform: translateX(-28px); }
+.screen.on .r { animation: rise .6s var(--ease) both; animation-delay: calc(var(--d, 0) * 55ms + 120ms); }
+@keyframes rise { from { opacity: 0; transform: translateY(10px); filter: blur(3px); } }
+
+.kicker { font: 600 10.5px var(--mono); letter-spacing: .2em; color: var(--mute); text-transform: uppercase; display: flex; align-items: center; gap: 8px; }
+.kicker::before { content: ""; width: 6px; height: 6px; border-radius: 50%; background: var(--red); }
+h1 { font-size: 30px; line-height: 1.15; letter-spacing: -.02em; font-weight: 650; margin: 14px 0 10px; }
+h1 em { font-style: normal; color: var(--mute); }
+p.lead { color: var(--mute); margin: 0; max-width: 440px; }
+.spacer { flex: 1; }
+
+.facts { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; margin-top: 26px; }
+.fact { background: var(--card); border-radius: 16px; padding: 14px 16px; }
+.fact .k { font: 600 9.5px var(--mono); letter-spacing: .16em; color: var(--dim); text-transform: uppercase; }
+.fact .val { margin-top: 6px; font-size: 13px; color: var(--fg); word-break: normal; overflow-wrap: break-word; }
+.chips { display: flex; gap: 6px; flex-wrap: wrap; margin-top: 6px; }
+.chip { font: 800 13px/1 var(--dot); letter-spacing: .06em; padding: 6px 9px 5px; border-radius: 999px; border: 1px solid var(--line2); color: var(--dim); }
+.chip.found { color: var(--fg); border-color: var(--fg); }
+
+.bar { display: flex; align-items: center; justify-content: space-between; gap: 14px; }
+.note { color: var(--dim); font-size: 12px; max-width: 330px; }
+.cta { height: 50px; padding: 0 30px; border-radius: 999px; background: var(--fg); color: #000; display: inline-flex; align-items: center; gap: 12px;
+  font: 900 18px/1 var(--dot); letter-spacing: .12em; transition: transform .4s var(--spring), background .2s, opacity .3s; }
+.cta:hover { background: #fff; }
+.cta:active { transform: scale(.96); }
+.cta svg { transition: transform .4s var(--ease); }
+.cta:hover svg { transform: translateX(3px); }
+.cta:disabled { opacity: .3; cursor: default; }
+.ghost { height: 40px; padding: 0 18px; border-radius: 999px; background: var(--card2); color: var(--fg); font-size: 13px; transition: background .2s, transform .3s var(--spring); display: inline-flex; align-items: center; gap: 8px; }
+.ghost:hover { background: #242424; }
+.ghost:active { transform: scale(.95); }
+.ghost.ok { background: var(--fg); color: #000; }
+.txt { color: var(--mute); font-size: 13px; transition: color .2s; }
+.txt:hover { color: var(--fg); }
+
+/* ---------- install steps ---------- */
+.top { display: flex; justify-content: space-between; align-items: flex-start; }
+.big { font: 900 64px/0.9 var(--dot); letter-spacing: -.01em; font-variant-numeric: tabular-nums; }
+.big small { font-size: 26px; color: var(--mute); }
+.steps { margin-top: 24px; display: flex; flex-direction: column; gap: 6px; }
+.st { background: var(--card); border-radius: 16px; padding: 13px 16px; display: grid; grid-template-columns: 14px 1fr auto; column-gap: 12px; align-items: center; transition: background .4s var(--ease); }
+.st .ic { width: 8px; height: 8px; border-radius: 50%; background: var(--line2); justify-self: center; transition: background .3s, transform .4s var(--spring); }
+.st .lb { font-size: 13.5px; color: var(--dim); transition: color .3s; }
+.st .dt { font: 600 10px var(--mono); letter-spacing: .1em; color: var(--dim); text-transform: uppercase; text-align: right; max-width: 260px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.st .dots { grid-column: 2 / 4; display: grid; grid-template-columns: repeat(40, 1fr); gap: 3px; margin-top: 0; max-height: 0; opacity: 0; transition: max-height .45s var(--ease), opacity .3s, margin .45s var(--ease); }
+.st .dots i { aspect-ratio: 1; border-radius: 50%; background: var(--line2); transition: background .2s; }
+.st .dots i.f { background: var(--fg); }
+.st .dots i.h { background: var(--red); animation: blink .6s steps(2) infinite; }
+.st.active { background: var(--card2); }
+.st.active .ic { background: var(--red); animation: blink .7s steps(2) infinite; }
+.st.active .lb { color: var(--fg); }
+.st.active .dt { color: var(--mute); }
+.st.active.dl .dots { max-height: 12px; opacity: 1; margin-top: 10px; }
+.st.active.wave .dots { max-height: 12px; opacity: 1; margin-top: 10px; }
+.st.active.wave .dots i { animation: wave 1.3s var(--ease) infinite; animation-delay: calc(var(--i) * 28ms); }
+.st.done .ic, .st.skip .ic { background: var(--fg); transform: scale(1.1); }
+.st.done .lb, .st.skip .lb { color: var(--fg); }
+.st.error .ic { background: var(--red); }
+.st.error .lb { color: var(--fg); }
+.st.error .dt { color: #ff8a84; white-space: normal; }
+@keyframes blink { 50% { opacity: .2; } }
+@keyframes wave { 0%, 100% { background: var(--line2); } 30% { background: var(--fg); } }
+.errbox { margin-top: 12px; color: #ff8a84; font-size: 12.5px; display: none; }
+.errbox.show { display: block; }
+
+/* ---------- done ---------- */
+.done-mark { width: 92px; height: 92px; margin-bottom: 8px; }
+.done-mark circle { transform-box: fill-box; transform-origin: center; transform: scale(0); }
+.screen.on .done-mark circle { animation: pop .45s var(--spring) forwards; animation-delay: calc(var(--i) * 40ms + 200ms); }
+.tips { margin-top: 22px; display: flex; flex-direction: column; gap: 8px; max-width: 470px; }
+.tips div { background: var(--card); border-radius: 14px; padding: 12px 16px; font-size: 13px; color: var(--mute); display: flex; gap: 12px; }
+.tips div b { color: var(--fg); font-weight: 600; }
+.tips div span:first-child { font: 900 14px/1.4 var(--dot); color: var(--fg); }
+.warn { margin-top: 12px; display: none; color: var(--fg); background: #1c0f10; border: 1px solid #3a1416; border-radius: 14px; padding: 12px 16px; font-size: 13px; max-width: 470px; }
+.warn.show { display: block; }
+
+@media (prefers-reduced-motion: reduce) { *, *::before, *::after { animation-duration: .01ms !important; transition-duration: .01ms !important; } }
+/* ---------- ColorSpeck additions ---------- */
+#logo { width: 228px; }
+.wait { display: flex; align-items: center; gap: 10px; font: 600 10.5px var(--mono); letter-spacing: .16em; text-transform: uppercase; color: var(--mute); }
+.wait i { width: 8px; height: 8px; border-radius: 50%; background: var(--red); animation: blink .8s steps(2) infinite; }
+.wait.ok { color: var(--fg); }
+.wait.ok i { background: var(--fg); animation: none; transform: scale(1.2); }
+.wait.new i { background: var(--red); animation: beat 1.6s ease-in-out infinite; }
+.facts { grid-template-columns: 1fr 1fr 1fr; margin-top: 20px; }
+.fact .val.big2 { font: 900 22px/1 var(--dot); letter-spacing: .04em; margin-top: 8px; }
+.fact .val.big2 em { font-style: normal; color: var(--dim); }
+.fact.hot { box-shadow: inset 0 0 0 1px #3a1416; background: #140c0d; }
+.fact.hot .val.big2 { color: #fff; }
+.inside { margin-top: 12px; background: var(--card); border-radius: 16px; padding: 12px 16px; }
+.inside .k { font: 600 9.5px var(--mono); letter-spacing: .16em; color: var(--dim); text-transform: uppercase; }
+.inside .chips { margin-top: 8px; }
+.inside .chip { font: 600 9.5px/1 var(--mono); letter-spacing: .08em; padding: 5px 8px; }
+.inside .chips { gap: 5px; }
+.chip.on { color: var(--mute); border-color: #2e2e2e; }
+.chip.dctl { color: #fff; border-color: var(--red); }
+.opts { margin-top: 10px; display: flex; flex-direction: column; gap: 6px; }
+.opt { display: flex; align-items: center; gap: 12px; font-size: 12.5px; color: var(--mute); cursor: pointer; }
+.opt b { color: var(--fg); font-weight: 600; }
+.sw { width: 34px; height: 20px; border-radius: 999px; background: var(--line2); position: relative; flex: none; transition: background .3s var(--ease); }
+.sw::after { content: ""; position: absolute; top: 2px; left: 2px; width: 16px; height: 16px; border-radius: 50%; background: #fff; transition: transform .45s var(--spring), background .3s; }
+.opt.on .sw { background: var(--fg); }
+.opt.on .sw::after { transform: translateX(14px); background: #000; }
+.links { display: flex; gap: 18px; align-items: center; }
+.notes { margin-top: 10px; max-height: 58px; overflow: auto; color: var(--mute); font-size: 12px; white-space: pre-wrap; background: var(--card); border-radius: 14px; padding: 10px 14px; display: none; }
+.notes.show { display: block; }
+.tips div code { font: 11.5px var(--mono); background: var(--card2); padding: 1px 6px; border-radius: 5px; color: var(--fg); }
+</style>
+</head>
+<body>
+<div class="app">
+  <aside class="rail">
+    <svg id="logo" viewBox="0 0 0 0"></svg>
+    <div class="tag">Colour tools for DaVinci Resolve — scripts, the Dock and the Skin DCTL, kept up to date in one place.</div>
+    <nav class="nav" id="nav">
+      <div data-s="home"><i></i><b>01</b>Status</div>
+      <div data-s="install"><i></i><b>02</b>Install</div>
+      <div data-s="done"><i></i><b>03</b>Done</div>
+    </nav>
+    <div class="credit"><span class="v" id="ver">V—</span><span class="marks"><img class="lab" src="{{LAB}}" alt="LAB."><i>×</i><img class="sunn" src="{{SUNN}}" alt="SUNN."></span><span>by <b>LAB.</b> x <b>SUNN.</b><br>Trithaset Chaimongkol</span></div>
+  </aside>
+
+  <main class="stage">
+    <!-- 01 status -->
+    <section class="screen" id="s-home">
+      <div class="kicker r" style="--d:0" id="hKick">ColorSpeck Manager</div>
+      <h1 class="r" style="--d:1" id="hTitle">Everything for Resolve,<br><em>in one go.</em></h1>
+      <p class="lead r" style="--d:2" id="hLead">Installs the ColorSpeck scripts, the Dock and the Skin DCTL into Resolve's own folders. No admin rights, and it checks GitHub for updates.</p>
+      <div class="facts r" style="--d:3">
+        <div class="fact"><div class="k">Installed</div><div class="val big2" id="fInst">—</div></div>
+        <div class="fact"><div class="k">This app</div><div class="val big2" id="fApp">—</div></div>
+        <div class="fact" id="fLatestBox"><div class="k">Latest · GitHub</div><div class="val big2" id="fLatest"><em>…</em></div></div>
+      </div>
+      <div class="inside r" style="--d:4"><div class="k">Inside</div><div class="chips" id="chips"></div></div>
+      <div class="notes r" style="--d:4" id="notes"></div>
+      <div class="opts r" style="--d:5">
+        <label class="opt on" id="optOld" style="display:none"><span class="sw"></span><span id="optOldTxt"></span></label>
+        <label class="opt" id="optStart"><span class="sw"></span><span><b>Check for updates</b> when Windows starts</span></label>
+      </div>
+      <div class="spacer"></div>
+      <div class="bar r" style="--d:6">
+        <div class="wait" id="hWait"><i></i><span id="hWaitTxt">Checking GitHub</span></div>
+        <span class="links"><button class="txt" id="btnUninstall" style="display:none">Uninstall</button>
+          <button class="cta" id="btnMain">INSTALL
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12h14M13 6l6 6-6 6"/></svg></button></span>
+      </div>
+    </section>
+
+    <!-- 02 install -->
+    <section class="screen" id="s-install">
+      <div class="top">
+        <div><div class="kicker r" style="--d:0" id="iKick">Installing</div>
+          <h1 class="r" style="--d:1" id="iTitle">Setting things up.</h1></div>
+        <div class="big r" style="--d:1" id="pct">0<small>%</small></div>
+      </div>
+      <div class="steps r" style="--d:2" id="steps"></div>
+      <div class="errbox" id="err"></div>
+      <div class="spacer"></div>
+      <div class="bar" id="iBar" style="visibility:hidden">
+        <span class="note">Close Resolve if it's holding a file, then try again.</span>
+        <button class="cta" id="btnRetry">RETRY</button>
+      </div>
+    </section>
+
+    <!-- 03 done -->
+    <section class="screen" id="s-done">
+      <svg class="done-mark" id="doneMark" viewBox="0 0 92 92"></svg>
+      <div class="kicker r" style="--d:0">Installed</div>
+      <h1 class="r" style="--d:1" id="dTitle">You're set.</h1>
+      <p class="lead r" style="--d:2" id="dLead">Restart Resolve once so it picks up the new scripts.</p>
+      <div class="tips r" style="--d:3">
+        <div><span>→</span><span><b>Dock</b> · Workspace › Scripts › <code>ColorSpeck</code> › ColorSpeck Dock. Its last button opens this app and turns red when an update is out.</span></div>
+        <div><span>→</span><span><b>Skin</b> · Color page › OpenFX › ResolveFX Color › <b>DCTL</b> › pick <code>ColorSpeck Skin</code>. New DCTLs show after Resolve restarts.</span></div>
+        <div><span>→</span><span><b>Shortcuts</b> · scripts moved into the ColorSpeck folder, so set your keys again in Keyboard Customization.</span></div>
+      </div>
+      <div class="spacer"></div>
+      <div class="bar r" style="--d:4"><span class="links"><button class="txt" id="btnScripts">Scripts folder</button><button class="txt" id="btnLut">DCTL folder</button><button class="txt" id="btnBackup" style="display:none">Old copies</button></span><button class="cta" id="btnFinish">FINISH</button></div>
+    </section>
+
+    <!-- uninstall -->
+    <section class="screen" id="s-uninstall">
+      <div class="kicker r" style="--d:0">Uninstall</div>
+      <h1 class="r" style="--d:1" id="uTitle">Remove ColorSpeck?</h1>
+      <p class="lead r" style="--d:2" id="uLead">Removes the ColorSpeck scripts, the DCTLs and this app. Backups of your old scripts stay in %APPDATA%\ColorSpeck\backup.</p>
+      <div class="spacer"></div>
+      <div class="bar r" style="--d:3"><span></span>
+        <span class="links"><button class="txt" id="btnUCancel">Cancel</button><button class="cta" id="btnRemove">REMOVE</button></span>
+      </div>
+    </section>
+  </main>
+</div>
+
+<script>
+const $ = s => document.querySelector(s);
+const STEPS = [
+  ['scripts', 'Scripts', 'Utility › ColorSpeck'],
+  ['dctl', 'DCTL', 'Resolve LUT folder'],
+  ['cleanup', 'Old copies', 'moved to a backup'],
+  ['app', 'ColorSpeck Manager', 'Start menu · update check'],
+];
+let info = {}, rel = null, state = {}, mode = 'install';
+
+/* ---------- dot-matrix wordmark ---------- */
+const GLYPH = {
+  c: ['....', '....', '.###', '#...', '#...', '.###', '....', '....'],
+  o: ['.....', '.....', '.###.', '#...#', '#...#', '.###.', '.....', '.....'],
+  l: ['##.', '.#.', '.#.', '.#.', '.#.', '.##', '...', '...'],
+  r: ['....', '....', '#.##', '##..', '#...', '#...', '....', '....'],
+  s: ['....', '....', '.###', '##..', '..##', '###.', '....', '....'],
+  p: ['.....', '.....', '####.', '#...#', '#...#', '####.', '#....', '#....'],
+  e: ['.....', '.....', '.###.', '#####', '#....', '.####', '.....', '.....'],
+  k: ['#...', '#...', '#..#', '#.#.', '###.', '#..#', '....', '....'],
+  '.': ['..', '..', '..', '..', '..', 'R.', '..', '..'],
+};
+function drawLogo() {
+  const svg = $('#logo'), word = [...'colorspeck.'], c = 10;
+  let x = 0, out = '';
+  for (const ch of word) {
+    const g = GLYPH[ch];
+    for (let r = 0; r < g.length; r++) for (let k = 0; k < g[r].length; k++) {
+      const v = g[r][k];
+      if (v === '.') continue;
+      const red = v === 'R';
+      out += `<circle class="${red ? 'red' : ''}" style="--i:${(x + k) + r * 2}" cx="${(x + k) * c + c / 2}" cy="${r * c + c / 2}" r="${red ? 4.6 : 3.9}" fill="${red ? '#d71921' : '#f4f4f4'}"/>`;
+    }
+    x += g[0].length + 1;
+  }
+  svg.setAttribute('viewBox', `0 0 ${(x - 1) * c} ${8 * c}`);
+  svg.innerHTML = out;
+}
+function drawDone() {
+  const P = ['.......', '......#', '.....#.', '#...#..', '.#.#...', '..#....', '.......'];
+  let out = '', i = 0;
+  P.forEach((row, r) => [...row].forEach((v, k) => {
+    out += `<circle style="--i:${v === '#' ? i++ : 0}" cx="${k * 13 + 7}" cy="${r * 13 + 7}" r="${v === '#' ? 4.6 : 1.6}" fill="${v === '#' ? '#f4f4f4' : '#2e2e2e'}"/>`;
+  }));
+  $('#doneMark').innerHTML = out;
+}
+
+/* ---------- navigation ---------- */
+const ORDER = ['home', 'install', 'done'];
+function go(name) {
+  document.querySelectorAll('.screen').forEach(s => {
+    const on = s.id === 's-' + name;
+    if (s.classList.contains('on') && !on) s.classList.add('past');
+    s.classList.toggle('on', on);
+    if (on) s.classList.remove('past');
+  });
+  const idx = ORDER.indexOf(name);
+  document.querySelectorAll('#nav div').forEach((d, i) => {
+    d.classList.toggle('on', i === idx);
+    d.classList.toggle('ok', idx >= 0 && i < idx);
+  });
+}
+
+/* ---------- versions ---------- */
+const vt = v => (String(v || '').match(/\d+/g) || []).slice(0, 3).map(Number).concat([0, 0, 0]).slice(0, 3);
+const gt = (a, b) => { const x = vt(a), y = vt(b); for (let i = 0; i < 3; i++) if (x[i] !== y[i]) return x[i] > y[i]; return false; };
+const V = v => v ? 'V' + v : '<em>—</em>';
+
+function render() {
+  const have = info.installed, app = info.version;
+  $('#fInst').innerHTML = V(have);
+  $('#fApp').innerHTML = V(app);
+  const latestBox = $('#fLatestBox');
+  let cta = 'INSTALL', k = 'ColorSpeck Manager', t = 'Everything for Resolve,<br><em>in one go.</em>';
+  let lead = 'Installs the ColorSpeck scripts, the Dock and the Skin DCTL into Resolve\'s own folders. No admin rights, and it checks GitHub for updates.';
+  mode = 'install';
+  if (rel && rel.newer) {
+    mode = 'self'; cta = 'UPDATE'; k = 'Update';
+    t = `ColorSpeck ${rel.tag} is out.<br><em>Update in one click.</em>`;
+    lead = 'Downloads the new ColorSpeck from GitHub and installs it over this one. Your settings stay.';
+    latestBox.classList.add('hot');
+  } else if (have && gt(app, have)) {
+    cta = 'UPDATE'; k = 'Update';
+    t = `Update to ${app}.<br><em>It's already in this app.</em>`;
+    lead = `Resolve has ColorSpeck ${have}. This replaces it with ${app}.`;
+  } else if (have && !gt(app, have)) {
+    cta = 'REINSTALL'; k = 'Up to date';
+    t = 'ColorSpeck is installed.<br><em>You\'re up to date.</em>';
+    lead = info.installedAt ? `Installed ${info.installedAt}. Reinstall puts back any file you changed or deleted.` : 'Reinstall puts back any file you changed or deleted.';
+  }
+  $('#hKick').textContent = k; $('#hTitle').innerHTML = t; $('#hLead').textContent = lead;
+  $('#btnMain').firstChild.textContent = cta + ' ';
+  $('#btnUninstall').style.display = have ? '' : 'none';
+  // GitHub state
+  const w = $('#hWait'), wt = $('#hWaitTxt');
+  w.classList.remove('ok', 'new');
+  if (!rel) { wt.textContent = 'Checking GitHub'; }
+  else if (rel.error) { $('#fLatest').innerHTML = '<em>—</em>'; wt.textContent = rel.error === 'offline' ? 'Offline · can\'t check updates' : 'GitHub · ' + rel.error; }
+  else {
+    $('#fLatest').innerHTML = V(rel.tag);
+    if (rel.newer) { w.classList.add('new'); wt.textContent = 'Update ready'; }
+    else { w.classList.add('ok'); wt.textContent = 'Up to date'; }
+  }
+  const n = $('#notes');
+  if (rel && rel.newer && rel.notes) { n.textContent = rel.notes.trim(); n.classList.add('show'); } else n.classList.remove('show');
+}
+
+async function boot() {
+  drawLogo(); drawDone(); buildSteps();
+  info = window.goInfo ? await goInfo() : { version: '1.0.0', scripts: [], dctls: [], old: [] };
+  $('#ver').textContent = 'V' + (info.version || '');
+  const sc = info.scripts || [];
+  $('#chips').innerHTML = (info.dctls || []).map(s => `<span class="chip dctl">${s.replace(/^ColorSpeck /, '').toUpperCase()} DCTL</span>`).join('') +
+    `<span class="chip on" title="${sc.join('\n')}">${sc.length} SCRIPTS</span><span class="chip on">DOCK</span>`;
+  if ((info.old || []).length) {
+    $('#optOld').style.display = '';
+    $('#optOldTxt').innerHTML = `<b>Move ${info.old.length} old script${info.old.length > 1 ? 's' : ''}</b> out of Utility · backup kept`;
+  }
+  $('#optStart').classList.toggle('on', !!info.startup);
+  if (info.uninstall) { $('#nav').style.visibility = 'hidden'; go('uninstall'); return; }
+  render(); go('home');
+  if (info.autoUpdate) { setTimeout(startInstall, 500); return; }   // new exe started by the old one
+  rel = window.goCheck ? await goCheck() : { error: 'offline' };
+  render();
+}
+
+$('#optOld').onclick = e => { e.preventDefault(); $('#optOld').classList.toggle('on'); };
+$('#optStart').onclick = async e => {
+  e.preventDefault();
+  const on = !$('#optStart').classList.contains('on');
+  const ok = window.goSetStartup ? await goSetStartup(on) : true;
+  if (ok) $('#optStart').classList.toggle('on', on);
+};
+$('#btnMain').onclick = () => mode === 'self' ? selfUpdate() : startInstall();
+$('#btnRetry').onclick = () => startInstall();
+$('#btnUninstall').onclick = () => go('uninstall');
+$('#btnUCancel').onclick = () => info.uninstall ? (window.goClose && goClose()) : go('home');
+
+function selfUpdate() {
+  $('#iKick').textContent = 'Updating'; $('#iTitle').textContent = 'Getting ' + rel.tag + '.';
+  $('#steps').innerHTML = `<div class="st active dl" id="st-self"><span class="ic"></span><span class="lb">Download ColorSpeck ${rel.tag} <span style="color:var(--dim)">· GitHub</span></span><span class="dt"></span><div class="dots">${Array.from({ length: 40 }, (_, i) => `<i style="--i:${i}"></i>`).join('')}</div></div>`;
+  go('install');
+  window.goSelfUpdate && goSelfUpdate();
+}
+
+function startInstall() {
+  buildSteps(); state = {};
+  $('#err').classList.remove('show');
+  $('#iBar').style.visibility = 'hidden';
+  $('#iKick').textContent = 'Installing'; $('#iTitle').textContent = 'Setting things up.';
+  go('install');
+  window.goInstall && goInstall({ cleanOld: $('#optOld').classList.contains('on') });
+}
+
+/* ---------- progress ---------- */
+function buildSteps() {
+  $('#steps').innerHTML = STEPS.map(([k, label, sub]) => `
+    <div class="st" id="st-${k}"><span class="ic"></span>
+      <span class="lb">${label}${sub ? ` <span style="color:var(--dim)">· ${sub}</span>` : ''}</span>
+      <span class="dt"></span>
+      <div class="dots">${Array.from({ length: 40 }, (_, i) => `<i style="--i:${i}"></i>`).join('')}</div></div>`).join('');
+  $('#pct').innerHTML = '0<small>%</small>';
+}
+function setStep(k, st, detail) {
+  state[k] = st;
+  const el = $('#st-' + k); if (!el) return;
+  el.classList.remove('active', 'done', 'skip', 'error', 'dl', 'wave');
+  el.classList.add(st);
+  if (st === 'active') el.classList.add('wave');
+  el.querySelector('.dt').textContent = detail || (st === 'done' ? 'done' : st === 'skip' ? 'skipped' : '');
+  const n = STEPS.filter(([key]) => state[key] === 'done' || state[key] === 'skip').length;
+  $('#pct').innerHTML = Math.round(n / STEPS.length * 100) + '<small>%</small>';
+}
+function setProg(k, done, total) {
+  const el = $('#st-' + k); if (!el) return;
+  const p = total > 0 ? done / total : 0, f = Math.round(p * 40);
+  el.querySelectorAll('.dots i').forEach((d, i) => d.className = i < f ? 'f' : (i === f ? 'h' : ''));
+  el.querySelector('.dt').textContent = total > 0 ? `${(done / 1048576).toFixed(1)} / ${(total / 1048576).toFixed(1)} MB` : `${(done / 1048576).toFixed(1)} MB`;
+  $('#pct').innerHTML = Math.round(p * 100) + '<small>%</small>';
+}
+
+$('#btnFinish').onclick = () => window.goClose && goClose();
+$('#btnScripts').onclick = () => window.goOpenFolder && goOpenFolder('scripts');
+$('#btnLut').onclick = () => window.goOpenFolder && goOpenFolder('lut');
+$('#btnBackup').onclick = () => window.goOpenFolder && goOpenFolder('backup');
+$('#btnRemove').onclick = () => {
+  $('#btnRemove').disabled = true;
+  $('#uTitle').textContent = 'Removing…';
+  window.goUninstall && goUninstall();
+};
+
+/* ---------- events from Go ---------- */
+window.ev = e => {
+  if (e.t === 'step') setStep(e.key, e.state, e.detail);
+  else if (e.t === 'progress') setProg(e.key, e.done, e.total);
+  else if (e.t === 'fail' || e.t === 'selfFail') {
+    $('#err').textContent = e.error; $('#err').classList.add('show');
+    $('#iTitle').textContent = 'Something went wrong.';
+    $('#iBar').style.visibility = 'visible';
+    if (e.t === 'selfFail') $('#btnRetry').onclick = () => selfUpdate();
+  } else if (e.t === 'installed') {
+    $('#dTitle').textContent = info.installed && info.installed !== info.version ? `Updated to ${info.version}.` : 'You\'re set.';
+    $('#dLead').textContent = e.resolveOpen ? 'Resolve is open: restart it so the new scripts and DCTLs show up.' : 'Open Resolve: the ColorSpeck scripts and DCTLs are ready.';
+    if (state.cleanup === 'done') $('#btnBackup').style.display = '';
+    setTimeout(() => go('done'), 450);
+  } else if (e.t === 'uninstalled') {
+    $('#uTitle').textContent = 'Removed.';
+    $('#uLead').textContent = 'ColorSpeck is gone from this PC. You can close this window.';
+    $('#btnRemove').style.display = 'none';
+    $('#btnUCancel').textContent = 'Close'; $('#btnUCancel').onclick = () => window.goClose && goClose();
+  }
+};
+boot();
+</script>
+</body>
+</html>
