@@ -1,5 +1,5 @@
 // ColorSpeck Skin  ·  v1.0
-// ColorSpeck · by LAB. x SUNN. (Trithaset Chaimongkol)
+// ColorSpeck · by SUNN. (Trithaset Chaimongkol)
 //
 // Finds skin tones by their position on the vectorscope (the skin tone line, ~123°)
 // and pulls them back onto the line: yellow skin gets less yellow, pink skin gets

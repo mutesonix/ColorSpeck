@@ -1282,7 +1282,7 @@ def main():
             ui.Label({'ID': 'bar', 'Text': '', 'Weight': 0, 'MinimumSize': [0, 22]}),
             ui.Label({'ID': 'stage', 'Text': 'พร้อม', 'Weight': 0, 'MinimumSize': [0, 24]}),
             ui.TextEdit({'ID': 'log', 'ReadOnly': True}),
-            ui.Label({'Text': 'ColorSpeck · by LAB. x SUNN. · v' + VERSION, 'Weight': 0, 'Alignment': {'AlignRight': True}}),
+            ui.Label({'Text': 'ColorSpeck · by SUNN. · v' + VERSION, 'Weight': 0, 'Alignment': {'AlignRight': True}}),
         ]))
     itm = win.GetItems()
 

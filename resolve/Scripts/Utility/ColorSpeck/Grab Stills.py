@@ -210,7 +210,7 @@ def main():
             ui.Button({'ID': 'go', 'Text': 'เก็บภาพ', 'StyleSheet': CSS_PRIMARY, 'MinimumSize': [0, H_BTN], 'Weight': 0}),
             caption('พร้อม', 'stage'),
             ui.TextEdit({'ID': 'log', 'ReadOnly': True, 'StyleSheet': CSS_LOG, 'MinimumSize': [0, 120]}),
-            ui.Label({'Text': 'ColorSpeck · by LAB. x SUNN. · v' + VERSION, 'StyleSheet': 'font-size:11px;color:#48484A;', 'Weight': 0,
+            ui.Label({'Text': 'ColorSpeck · by SUNN. · v' + VERSION, 'StyleSheet': 'font-size:11px;color:#48484A;', 'Weight': 0,
                       'Alignment': {'AlignHCenter': True}, 'MinimumSize': [0, 20]}),
         ]))
     itm = win.GetItems()

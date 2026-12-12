@@ -313,7 +313,7 @@ def main():
                          'Weight': 0, 'MinimumSize': [0, 28]}),
             ui.Label({'ID': 'stage', 'Text': 'เปิดหน้า Color แล้วกด 1', 'Weight': 0, 'MinimumSize': [0, 24]}),
             ui.TextEdit({'ID': 'log', 'ReadOnly': True, 'MinimumSize': [0, 120]}),
-            ui.Label({'Text': 'ColorSpeck · by LAB. x SUNN. · v' + VERSION, 'Weight': 0, 'Alignment': {'AlignRight': True}}),
+            ui.Label({'Text': 'ColorSpeck · by SUNN. · v' + VERSION, 'Weight': 0, 'Alignment': {'AlignRight': True}}),
         ]))
     itm = win.GetItems()
     hdr = itm['tree'].NewItem()

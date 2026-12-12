@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 """
 ColorSpeck Dock — floating script launcher for DaVinci Resolve
-ColorSpeck · by LAB. x SUNN. (Trithaset Chaimongkol)
+ColorSpeck · by SUNN. (Trithaset Chaimongkol)
 
 A small always-on-top bar with one dot-matrix icon per script in your
 Scripts/Utility folder (and its subfolders). New scripts get a button on the

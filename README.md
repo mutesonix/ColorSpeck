@@ -2,7 +2,7 @@
 
 Colour tools for DaVinci Resolve: scripts, a floating Dock and the Skin DCTL, installed and kept up to date by **ColorSpeck Manager**.
 
-ColorSpeck · by LAB. x SUNN. (Trithaset Chaimongkol)
+ColorSpeck · by SUNN. (Trithaset Chaimongkol)
 
 ## Install (Windows)
 

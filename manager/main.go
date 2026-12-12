@@ -1,7 +1,7 @@
 //go:build windows
 
 // ColorSpeck Manager — installs and updates the ColorSpeck tools for DaVinci Resolve.
-// ColorSpeck · by LAB. x SUNN. (Trithaset Chaimongkol)
+// ColorSpeck · by SUNN. (Trithaset Chaimongkol)
 //
 // Per-user, no admin (the LUT folder may ask once for permission):
 //   %APPDATA%\Blackmagic Design\DaVinci Resolve\Support\Fusion\Scripts\Utility\ColorSpeck   scripts
@@ -41,7 +41,7 @@ var Version = "0.0.0" // set by build.sh with -ldflags "-X main.Version=..."
 
 const (
 	AppName   = "ColorSpeck"
-	Publisher = "LAB. x SUNN. (Trithaset Chaimongkol)"
+	Publisher = "SUNN. (Trithaset Chaimongkol)"
 	Repo      = "mutesonix/ColorSpeck"
 	UninstKey = `Software\Microsoft\Windows\CurrentVersion\Uninstall\ColorSpeck`
 	RunKey    = `Software\Microsoft\Windows\CurrentVersion\Run`
@@ -59,9 +59,6 @@ var fontsCSS string
 
 //go:embed sunn.svg
 var sunnSVG []byte
-
-//go:embed lab.svg
-var labSVG []byte
 
 //go:embed Doto.woff2
 var dotoFont []byte
@@ -158,7 +155,6 @@ func main() {
 	html := strings.Replace(uiHTML, "{{FONT}}", base64.StdEncoding.EncodeToString(dotoFont), 1)
 	html = strings.Replace(html, "{{FONTSCSS}}", fontsCSS, 1)
 	html = strings.Replace(html, "{{SUNN}}", "data:image/svg+xml;base64,"+base64.StdEncoding.EncodeToString(sunnSVG), 1)
-	html = strings.Replace(html, "{{LAB}}", "data:image/svg+xml;base64,"+base64.StdEncoding.EncodeToString(labSVG), 1)
 	w.SetHtml(html)
 	w.Run()
 	w.Destroy()
