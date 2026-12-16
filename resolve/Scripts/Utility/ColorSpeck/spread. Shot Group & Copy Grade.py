@@ -10,6 +10,10 @@ Workflow (Color page):
                  clip's Clip Color in Resolve.
   2. Copy grade: grade one shot, keep it selected, press "Copy" -> the grade goes to every
                  clip on the timeline that has the same Clip Color.
+  3. Same source: press "Copy to shots from the same file" -> the grade goes to every shot
+                 that was cut from the same camera file. On an editor export the file is
+                 read from the EP's FCPXML (EP.x.fcpxmld next to EP.x.mp4); without an XML the
+                 shots are compared by image with a stricter threshold than step 1.
 
 Installed by ColorSpeck Manager to
   %APPDATA%\\Blackmagic Design\\DaVinci Resolve\\Support\\Fusion\\Scripts\\Utility\\ColorSpeck\\
@@ -17,8 +21,14 @@ run it from Workspace > Scripts > ColorSpeck > spread. Shot Group & Copy Grade (
 Needs Resolve 18+ (tested target: 21) and ffmpeg.
 """
 import os, re, json, math, time, subprocess, shutil, tempfile
+import xml.etree.ElementTree as ET
+from fractions import Fraction as F
+try:
+    from urllib.parse import unquote
+except ImportError:  # pragma: no cover
+    from urllib import unquote
 
-VERSION = '2.2'
+VERSION = '2.3'
 BTN_H = 34
 SETTINGS = os.path.join(os.path.expanduser('~'), '.sunn_spread.json')
 NO_WINDOW = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
@@ -26,6 +36,7 @@ COLORS = ['Orange', 'Apricot', 'Yellow', 'Lime', 'Olive', 'Green', 'Teal', 'Navy
           'Blue', 'Purple', 'Violet', 'Pink', 'Tan', 'Beige', 'Brown', 'Chocolate']
 GW, GH = 24, 42          # analysis frame (portrait); swapped for landscape
 SAMPLES = (0.3, 0.5, 0.7)
+SAME_TH = 0.15           # image fallback: max distance for 'same camera file' (step 1 default is 0.33)
 
 
 # ======================================================================
@@ -202,6 +213,321 @@ def cluster(feats, threshold, dm=None):
 
 
 # ======================================================================
+# FCPXML (same parser as conform.) -> which camera file each part of the export shows
+# ======================================================================
+def T(s):
+    if s is None or s == '':
+        return F(0)
+    s = s[:-1] if s.endswith('s') else s
+    return F(s)
+
+
+def interp_timemap(tm, t):
+    pts = [(T(p.get('time')), T(p.get('value'))) for p in tm.findall('timept')]
+    if not pts:
+        return t
+    for (t0, v0), (t1, v1) in zip(pts, pts[1:]):
+        if t0 <= t <= t1:
+            return v0 if t1 == t0 else v0 + (v1 - v0) * (t - t0) / (t1 - t0)
+    tl, vl = pts[-1]
+    return vl + (t - tl)
+
+
+class Plan(object):
+    def __init__(self):
+        self.items = []      # dicts: kind v/a, asset, src (sec Fraction), rec (sec), dur, lane, transform, flags
+        self.notes = []      # things we could not carry over
+        self.fps = F(25)
+        self.width = 1920
+        self.height = 1080
+        self.name = 'Timeline'
+        self.duration = F(0)
+
+
+def build_plan(xml_path, project_index=0):
+    root = ET.parse(xml_path).getroot()
+    res = root.find('resources')
+    formats = {f.get('id'): f for f in res.findall('format')}
+    assets = {}
+    for a in res.findall('asset'):
+        mr = a.find('media-rep')
+        src = mr.get('src') if mr is not None else a.get('src')
+        path = unquote(src[len('file://'):]) if src and src.startswith('file://') else (src or '')
+        assets[a.get('id')] = {
+            'id': a.get('id'), 'name': a.get('name'), 'path': path,
+            'v': a.get('hasVideo') == '1', 'a': a.get('hasAudio') == '1',
+            'start': T(a.get('start')), 'dur': T(a.get('duration')),
+        }
+    medias = {m.get('id'): m for m in res.findall('media')}
+    angles = {}
+    for mid, m in medias.items():
+        mc = m.find('multicam')
+        if mc is None:
+            continue
+        for ang in mc.findall('mc-angle'):
+            angles[(mid, ang.get('angleID'))] = (m.get('name') + '/' + ang.get('name'),
+                                                 [c for c in ang if c.tag != 'gap'])
+
+    projects = list(root.iter('project'))
+    if not projects:
+        raise ValueError('ไม่พบ project ในไฟล์นี้')
+    proj = projects[min(project_index, len(projects) - 1)]
+    seq = proj.find('sequence')
+    plan = Plan()
+    plan.name = proj.get('name') or 'Timeline'
+    fmt = formats.get(seq.get('format'))
+    if fmt is not None:
+        if fmt.get('frameDuration'):
+            plan.fps = 1 / T(fmt.get('frameDuration'))
+        plan.width = int(fmt.get('width') or 1920)
+        plan.height = int(fmt.get('height') or 1080)
+    seq_start = T(seq.get('tcStart'))
+    plan.duration = T(seq.get('duration'))
+    plan.assets = assets
+
+    def transform_of(el):
+        tr = el.find('adjust-transform')
+        if tr is None:
+            return None
+        out = {}
+        if tr.get('scale'):
+            sx, sy = (tr.get('scale').split() + [None])[:2]
+            out['scale'] = (float(sx), float(sy or sx))
+        if tr.get('position'):
+            px, py = (tr.get('position').split() + ['0'])[:2]
+            out['position'] = (float(px), float(py))
+        if tr.get('rotation'):
+            out['rotation'] = float(tr.get('rotation'))
+        if tr.find('.//keyframe') is not None:
+            out['animated'] = True
+        return out or None
+
+    def emit(kind, asset_id, src, rec, dur, lane, transform=None, flags=(), label=''):
+        if asset_id not in assets:
+            return
+        a = assets[asset_id]
+        if kind == 'v' and not a['v']:
+            return
+        if kind == 'a' and not a['a']:
+            return
+        plan.items.append({'kind': kind, 'asset': asset_id, 'src': src - a['start'], 'rec': rec,
+                           'dur': dur, 'lane': lane, 'transform': transform,
+                           'flags': list(flags), 'label': label or a['name']})
+
+    def audio_disabled(el):
+        if el.get('srcEnable') == 'video':
+            return True
+        acs = el.findall('audio-channel-source')
+        return bool(acs) and all(x.get('enabled') == '0' for x in acs)
+
+    def media_at(item, M):
+        """angle item (asset-clip / clip) at multicam time M -> list of (kind, asset_id, media_time)."""
+        u = T(item.get('start')) + (M - T(item.get('offset')))
+        if item.tag == 'asset-clip':
+            out = [('v', item.get('ref'), u)]
+            if not audio_disabled(item):
+                out.append(('a', item.get('ref'), u))
+            return out
+        out = []
+        for c in item:
+            if c.tag in ('asset-clip', 'clip', 'video', 'audio'):
+                o, d = T(c.get('offset')), T(c.get('duration'))
+                if d == 0 or o <= u < o + d:
+                    if c.tag in ('video', 'audio'):
+                        if c.get('ref') in assets:
+                            out.append(('v' if c.tag == 'video' else 'a', c.get('ref'),
+                                        T(c.get('start')) + (u - o)))
+                    else:
+                        out += media_at(c, u)
+        return out
+
+    def find_angle_item(key, M, label):
+        name, items = angles[key]
+        for it in items:
+            o, d = T(it.get('offset')), T(it.get('duration'))
+            if o <= M < o + d:
+                return it
+        plan.notes.append('%s: angle %s ไม่มี media ณ จุดที่ตัด' % (label, name))
+        return None
+
+    def walk(el, base, cstart, lane, window):
+        for e in el:
+            tag = e.tag
+            if tag in ('mc-source', 'timeMap', 'conform-rate', 'metadata', 'note', 'marker', 'chapter-marker',
+                       'keyword', 'rating', 'audio-channel-source', 'audio-role-source') or tag.startswith('adjust-') \
+                    or tag.startswith('filter-') or tag == 'param' or tag == 'data':
+                continue
+            off, dur, st = T(e.get('offset')), T(e.get('duration')), T(e.get('start'))
+            a0 = base + off - cstart
+            elane = lane + int(e.get('lane') or 0)
+            w = (max(window[0], a0), min(window[1], a0 + dur))
+            label = '%s @%s' % (e.get('name') or tag, tc_str(a0, plan.fps))
+            if tag == 'spine':
+                walk(e, a0, F(0), elane, w)
+                continue
+            if tag == 'gap':
+                walk(e, a0, st, elane, w)
+                continue
+            if tag == 'transition':
+                plan.notes.append('transition "%s" ที่ %s — ต้องใส่เองใน Resolve' % (e.get('name'), tc_str(a0, plan.fps)))
+                continue
+            if tag == 'title':
+                plan.notes.append('title "%s" ที่ %s — ข้าม' % (e.get('name'), tc_str(a0, plan.fps)))
+                walk(e, a0, st, elane, w)
+                continue
+            if w[1] <= w[0]:
+                continue
+            enabled = e.get('enabled') != '0'
+            tm = e.find('timeMap')
+            flags = ['speed'] if tm is not None else []
+            trim = w[0] - a0
+            if tag == 'asset-clip' and enabled:
+                ms = interp_timemap(tm, st + trim) if tm is not None else st + trim
+                tr = transform_of(e)
+                emit('v', e.get('ref'), ms, w[0], w[1] - w[0], elane, tr, flags)
+                if not audio_disabled(e):
+                    emit('a', e.get('ref'), ms, w[0], w[1] - w[0], elane, None, flags)
+            elif tag in ('video', 'audio') and enabled:
+                if e.get('ref') in assets:
+                    ms = interp_timemap(tm, st + trim) if tm is not None else st + trim
+                    emit('v' if tag == 'video' else 'a', e.get('ref'), ms, w[0], w[1] - w[0], elane,
+                         transform_of(e) if tag == 'video' else None, flags)
+                elif tag == 'video':
+                    plan.notes.append('generator "%s" ที่ %s — ข้าม' % (e.get('name'), tc_str(a0, plan.fps)))
+            elif tag == 'clip' and enabled:
+                tr = transform_of(e)
+                before = len(plan.items)
+                walk(e, a0, st, elane, w)
+                if tr:
+                    for it in plan.items[before:]:
+                        if it['kind'] == 'v' and not it['transform']:
+                            it['transform'] = tr
+                if tm is not None:
+                    for it in plan.items[before:]:
+                        it['flags'].append('speed')
+                if e.find('filter-video') is not None:
+                    plan.notes.append('"%s" มี effect (%s) — ต้องทำใหม่' % (e.get('name'), e.find('filter-video').get('name')))
+                continue
+            elif tag == 'ref-clip' and enabled:
+                m = medias.get(e.get('ref'))
+                sq = m.find('sequence') if m is not None else None
+                if sq is not None and sq.find('spine') is not None:
+                    walk(sq.find('spine'), a0, st, elane, w)
+            elif tag == 'mc-clip' and enabled:
+                mid = e.get('ref')
+                en = e.get('srcEnable') or 'all'
+                vsrc = asrc = None
+                for s in e.findall('mc-source'):
+                    se = s.get('srcEnable')
+                    if se in ('video', 'all'): vsrc = s
+                    if se in ('audio', 'all'): asrc = s
+                if en == 'video': asrc = None
+                if en == 'audio': vsrc = None
+                M = interp_timemap(tm, st + trim) if tm is not None else st + trim
+                for src_el, kind in ((vsrc, 'v'), (asrc, 'a')):
+                    if src_el is None:
+                        continue
+                    key = (mid, src_el.get('angleID'))
+                    if key not in angles:
+                        continue
+                    it = find_angle_item(key, M, label)
+                    if it is None:
+                        continue
+                    for k, aid, mt in media_at(it, M):
+                        if k != kind:
+                            continue
+                        tr = transform_of(src_el) if kind == 'v' else None
+                        emit(kind, aid, mt, w[0], w[1] - w[0], elane, tr, flags, label=assets[aid]['name'] if aid in assets else '')
+            # connected / nested children
+            walk(e, a0, st, elane, w)
+
+    spine = seq.find('spine')
+    walk(spine, -seq_start, F(0), 0, (F(-10 ** 9), F(10 ** 9)))
+    return plan
+
+
+def tc_str(t, fps):
+    f = int(round(t * fps))
+    fr = int(round(fps))
+    s, ff = divmod(f, fr)
+    m, s = divmod(s, 60)
+    h, m = divmod(m, 60)
+    return '%02d:%02d:%02d:%02d' % (h, m, s, ff)
+
+
+
+XML_EXT = ('.fcpxml',)
+
+
+def find_fcpxml(media_path):
+    """editor export EP.2/EP.2.mp4 -> EP.2/EP.2.fcpxmld/Info.fcpxml (or EP.2.fcpxml) next to it.
+    Falls back to the only FCPXML in that folder. '' if nothing found."""
+    d = os.path.dirname(media_path)
+    base = os.path.splitext(os.path.basename(media_path))[0].strip().lower()
+    try:
+        names = os.listdir(d)
+    except OSError:
+        return ''
+    bundles, files = [], []
+    for n in names:
+        if n.startswith('._'):  # macOS AppleDouble files that come along on exFAT drives
+            continue
+        full = os.path.join(d, n)
+        low = n.strip().lower()
+        if low.endswith('.fcpxmld') and os.path.isfile(os.path.join(full, 'Info.fcpxml')):
+            bundles.append((os.path.splitext(low)[0], os.path.join(full, 'Info.fcpxml')))
+        elif low.endswith(XML_EXT) and os.path.isfile(full):
+            files.append((os.path.splitext(low)[0], full))
+    for stem, path in bundles + files:
+        if stem.strip() == base:
+            return path
+    if len(bundles) + len(files) == 1:
+        return (bundles + files)[0][1]
+    return ''
+
+
+def asset_key(plan, aid):
+    a = plan.assets.get(aid) or {}
+    p = (a.get('path') or '').replace('\\', '/').lower()
+    return p or ('name:' + (a.get('name') or aid))
+
+
+def visible_at(vis, t):
+    """top-most enabled video item of the plan at sequence time t"""
+    best = None
+    for it in vis:
+        if it['rec'] <= t < it['rec'] + it['dur'] and (best is None or it['lane'] >= best['lane']):
+            best = it
+    return best
+
+
+def source_of(plan, vis, t0, dur):
+    """which camera file is on screen for most of [t0, t0+dur] of the export
+    -> (key, label, source seconds at the middle) or None"""
+    votes = {}
+    mid = None
+    for k, o in enumerate((0.1, 0.3, 0.5, 0.7, 0.9)):
+        t = F(t0 + dur * o).limit_denominator(100000)
+        it = visible_at(vis, t)
+        if it is None:
+            continue
+        key = asset_key(plan, it['asset'])
+        votes[key] = votes.get(key, 0) + 1
+        if k == 2 or mid is None:
+            mid = (key, it, t)
+    if not votes:
+        return None
+    key = max(votes, key=lambda kk: votes[kk])
+    if mid[0] == key:
+        it, t = mid[1], mid[2]
+    else:
+        it = [x for x in vis if asset_key(plan, x['asset']) == key][0]
+        t = it['rec']
+    a = plan.assets.get(it['asset']) or {}
+    return key, a.get('name') or it['label'], float(it['src'] + (t - it['rec']))
+
+
+# ======================================================================
 # Resolve side
 # ======================================================================
 def get_resolve():
@@ -296,6 +622,10 @@ def timeline_items(tl):
     return out
 
 
+def norm_path(p):
+    return os.path.normcase(os.path.normpath(p or ''))
+
+
 def item_key(ti):
     try:
         return ti.GetUniqueId()
@@ -362,7 +692,7 @@ def main():
     st = load_settings()
     state = {'shots': [], 'feats': [], 'groups': [], 'dm': None,
              'thumbs': tempfile.mkdtemp(prefix='spread_'), 'sheets': {}, 'done': set(),
-             'thumb': {}, 'rowsheet': {}}
+             'thumb': {}, 'rowsheet': {}, 'plans': {}, 'src': None, 'xml_pick': {}}
 
     def section(text):
         return ui.Label({'Text': text, 'StyleSheet': CSS_SECTION, 'Weight': 0, 'MinimumSize': [0, 30]})
@@ -373,7 +703,7 @@ def main():
             d['ID'] = id_
         return ui.Label(d)
 
-    win = disp.AddWindow({'ID': 'spreadWin', 'WindowTitle': 'spread.', 'Geometry': [240, 40, 500, 960]},
+    win = disp.AddWindow({'ID': 'spreadWin', 'WindowTitle': 'spread.', 'Geometry': [240, 30, 500, 1010]},
         ui.VGroup({'Spacing': 8, 'Margin': 18}, [
             ui.Label({'Text': 'spread.', 'StyleSheet': CSS_TITLE, 'Weight': 0, 'MinimumSize': [0, 40]}),
             caption('จัดกลุ่มช็อตที่ถ่ายฝั่งเดียวกัน แล้วเกลี่ยเกรดจากช็อตต้นแบบ'),
@@ -389,7 +719,7 @@ def main():
                           'Alignment': {'AlignRight': True}}),
             ]),
             caption('ปล่อยแถบเลื่อนแล้วจัดกลุ่มใหม่ทันที · ย้ายช็อตข้ามกลุ่ม = เปลี่ยน Clip Color ใน Resolve', 'thv'),
-            ui.Tree({'ID': 'tree', 'StyleSheet': CSS_TREE, 'MinimumSize': [0, 300], 'RootIsDecorated': False,
+            ui.Tree({'ID': 'tree', 'StyleSheet': CSS_TREE, 'MinimumSize': [0, 250], 'RootIsDecorated': False,
                      'AlternatingRowColors': False, 'IconSize': [246, 72], 'WordWrap': True}),
             ui.Button({'ID': 'sheet', 'Text': 'แตะกลุ่มเพื่อดูภาพตัวอย่าง', 'StyleSheet': CSS_PREVIEW + 'QPushButton{color:#636366;}',
                        'MinimumSize': [0, 150], 'IconSize': [440, 140], 'Weight': 0}),
@@ -400,6 +730,11 @@ def main():
                       'StyleSheet': 'QLabel{background:#1C1C1E;border-radius:12px;padding:10px 14px;color:#8E8E93;font-size:14px;}'}),
             ui.Button({'ID': 'copy', 'Text': 'Copy เกรดไปทั้งกลุ่ม', 'StyleSheet': CSS_PRIMARY,
                        'MinimumSize': [0, H_BTN], 'Weight': 0}),
+            ui.Button({'ID': 'copysrc', 'Text': 'Copy เกรดไปช็อตจากไฟล์เดียวกัน', 'StyleSheet': CSS_PRIMARY,
+                       'MinimumSize': [0, H_BTN], 'Weight': 0}),
+            caption('ไฟล์เดียวกัน: อ่านจาก FCPXML ของ EP (หาเองข้างไฟล์ export) · ไม่มี XML จะเทียบภาพแทน', 'xmlinfo'),
+            ui.Button({'ID': 'pickxml', 'Text': 'เลือก FCPXML เอง…', 'StyleSheet': CSS_SECONDARY,
+                       'MinimumSize': [0, 38], 'Weight': 0}),
             ui.CheckBox({'ID': 'onlynew', 'Text': 'ไม่ทับช็อตที่ copy ไปแล้ว', 'StyleSheet': CSS_TOGGLE,
                          'Checked': st.get('onlynew', True), 'Weight': 0, 'MinimumSize': [0, 36]}),
 
@@ -523,15 +858,12 @@ def main():
         state['active_key'] = None
         refresh_active()
 
-    def on_analyse(ev):
-        proj, tl = current()
-        if tl is None:
-            stage('ไม่มี timeline ที่เปิดอยู่')
-            return
+    def measure(proj, tl):
+        """grab small frames of every shot and compute features -> state['shots'/'feats'/'dm']"""
         ff = find_ffmpeg(st.get('ff', ''))
         if not ff:
             stage('หา ffmpeg ไม่เจอ — ติดตั้งด้วย winget install ffmpeg')
-            return
+            return False
         state['ff'] = ff
         fps = tl_fps(tl, proj)
         state['fps'] = fps
@@ -541,8 +873,6 @@ def main():
         except Exception:
             w, h = 1080, 1920
         gw, gh = (32, 56) if h >= w else (56, 32)
-        itm['analyse'].Enabled = False
-        itm['analyse'].Text = 'กำลังวิเคราะห์…'
         t0 = time.time()
         shots = []
         for track, ti in timeline_items(tl):
@@ -552,9 +882,7 @@ def main():
                               'path': sw[0], 'src': sw[1], 'dur': sw[2]})
         if not shots:
             stage('ไม่เจอคลิปที่มีไฟล์บน timeline')
-            itm['analyse'].Enabled = True
-            itm['analyse'].Text = 'วิเคราะห์ช็อตใน timeline'
-            return
+            return False
         reqs = [(i, s_['path'], s_['src'] + s_['dur'] * o) for i, s_ in enumerate(shots) for o in (0.2, 0.5, 0.8)]
         frames = [[] for _ in shots]
         workers = max(4, min(12, os.cpu_count() or 8))
@@ -565,11 +893,23 @@ def main():
                     stage('ดึงภาพ %d / %d' % (k + 1, len(reqs)))
         stage('คำนวณความเหมือน…')
         feats = [features(f, gw, gh) for f in frames]
-        state.update(shots=shots, feats=feats, dm=distance_matrix(feats), thumb={}, rowsheet={})
+        state.update(shots=shots, feats=feats, dm=distance_matrix(feats), thumb={}, rowsheet={},
+                     tl_name=tl.GetName())
         log('%s — %d ช็อต · %.0f วินาที' % (tl.GetName(), len(shots), time.time() - t0))
-        apply_groups()
+        return True
+
+    def on_analyse(ev):
+        proj, tl = current()
+        if tl is None:
+            stage('ไม่มี timeline ที่เปิดอยู่')
+            return
+        itm['analyse'].Enabled = False
+        itm['analyse'].Text = 'กำลังวิเคราะห์…'
+        ok = measure(proj, tl)
+        if ok:
+            apply_groups()
         itm['analyse'].Enabled = True
-        itm['analyse'].Text = 'วิเคราะห์ใหม่'
+        itm['analyse'].Text = 'วิเคราะห์ใหม่' if ok else 'วิเคราะห์ช็อตใน timeline'
 
     def on_slider(ev):
         save_settings(dict(st, th2=itm['th'].Value))
@@ -636,6 +976,164 @@ def main():
             stage('copy ไม่สำเร็จ — ต้องอยู่หน้า Color')
         save_settings(dict(st, th2=itm['th'].Value, onlynew=bool(itm['onlynew'].Checked)))
 
+    # ------------------------------------------------------------------ same source file
+    def plan_for(media_path):
+        """FCPXML plan for an editor export (cached); None = this file is not an export with an XML"""
+        k = norm_path(media_path)
+        if k in state['plans']:
+            return state['plans'][k]
+        xml = state['xml_pick'].get(k) or find_fcpxml(media_path)
+        plan = None
+        if xml:
+            try:
+                plan = build_plan(xml)
+                plan.xml = xml
+                plan.vis = [it for it in plan.items if it['kind'] == 'v']
+                log('FCPXML: %s (%d ชิ้นภาพ)' % (xml, len(plan.vis)))
+            except Exception as e:
+                log('อ่าน FCPXML ไม่ได้: %s — %s' % (xml, e))
+                plan = None
+        state['plans'][k] = plan
+        return plan
+
+    def source_table(tl):
+        """item key -> (source key, label, how) for every enabled shot; cached per timeline + cut list"""
+        items = timeline_items(tl)
+        sig = (tl.GetName(), tuple(item_key(ti) for _, ti in items))
+        if state['src'] and state['src'][0] == sig:
+            return state['src'][1]
+        proj = r.GetProjectManager().GetCurrentProject()
+        fps = tl_fps(tl, proj)
+        table, by_file = {}, {}
+        for _, ti in items:
+            mpi = ti.GetMediaPoolItem()
+            sw = source_window(ti, mpi, fps)
+            if not sw:
+                continue
+            plan = plan_for(sw[0])
+            if plan is not None:
+                got = source_of(plan, plan.vis, sw[1], sw[2])
+                if got:
+                    table[item_key(ti)] = (got[0], got[1], 'xml')
+                    continue
+            # real camera file on the timeline (e.g. a conform. timeline): the file itself is the source
+            table[item_key(ti)] = (norm_path(sw[0]), os.path.basename(sw[0]), 'file')
+            by_file.setdefault(norm_path(sw[0]), []).append(item_key(ti))
+        # one long file under most of the timeline = an editor export without an XML -> compare images
+        n = max(1, len(items))
+        for k, keys in by_file.items():
+            if len(keys) >= 4 and len(keys) >= 0.6 * n:
+                for kk in keys:
+                    table[kk] = (None, table[kk][1], 'image')
+        state['src'] = (sig, table)
+        return table
+
+    def image_matches(proj, tl, sid):
+        """fallback without an XML: shots whose frames look nearly identical to the selected one"""
+        if not state['shots'] or state.get('tl_name') != tl.GetName():
+            stage('ไม่มี FCPXML — กำลังเทียบภาพทุกช็อต…')
+            if not measure(proj, tl):
+                return None
+        idx = dict((item_key(s_['ti']), i) for i, s_ in enumerate(state['shots']))
+        if sid not in idx:
+            return []
+        me = state['feats'][idx[sid]]
+        if me is None:
+            return []
+        out = []
+        for k, i in idx.items():
+            f = state['feats'][i]
+            if k != sid and f is not None and distance(me, f) <= SAME_TH:
+                out.append(k)
+        return out
+
+    def same_source_keys(tl, ti, measure_ok=False):
+        """-> (label, how, [item keys of the other shots from the same file]) or None"""
+        table = source_table(tl)
+        sid = item_key(ti)
+        if sid not in table:
+            return None
+        key, label, how = table[sid]
+        if how == 'image':
+            if not measure_ok:
+                return label, how, None
+            proj = r.GetProjectManager().GetCurrentProject()
+            m = image_matches(proj, tl, sid)
+            return (label, how, m) if m is not None else None
+        return label, how, [k for k, v in table.items() if k != sid and v[0] == key]
+
+    def on_copysrc(ev):
+        proj, tl = current()
+        if tl is None:
+            stage('ไม่มี timeline ที่เปิดอยู่')
+            return
+        src = tl.GetCurrentVideoItem()
+        if src is None:
+            stage('ยังไม่ได้เลือกช็อต — คลิกช็อตต้นแบบในหน้า Color')
+            return
+        itm['copysrc'].Enabled = False
+        try:
+            got = same_source_keys(tl, src, measure_ok=True)
+        finally:
+            itm['copysrc'].Enabled = True
+        if got is None:
+            stage('หาไฟล์ต้นทางของช็อตนี้ไม่ได้')
+            return
+        label, how, keys = got
+        skip = bool(itm['onlynew'].Checked)
+        want = set(k for k in keys if not (skip and k in state['done']))
+        targets = [ti for _, ti in timeline_items(tl) if item_key(ti) in want]
+        if not targets:
+            stage('ไม่มีช็อตอื่นที่ภาพเหมือนกัน' if how == 'image' else 'ไม่มีช็อตอื่นจาก %s ที่ต้อง copy' % label)
+            return
+        stage('กำลัง copy ไป %d ช็อต…' % len(targets))
+        ok = False
+        try:
+            ok = src.CopyGrades(targets)
+        except Exception as e:
+            log('CopyGrades error: %s' % e)
+        fps = state.get('fps') or tl_fps(tl, proj)
+        if ok:
+            for ti in targets:
+                state['done'].add(item_key(ti))
+            where = {'xml': 'FCPXML', 'file': 'ไฟล์บน timeline', 'image': 'เทียบภาพ'}[how]
+            log('✓ %s → %d ช็อตจากไฟล์เดียวกัน (%s, %s): %s' % (
+                src.GetName(), len(targets), label, where,
+                ', '.join(tc(int(ti.GetStart()), fps) for ti in targets[:20]) + (' …' if len(targets) > 20 else '')))
+            state['active_key'] = None
+            if how == 'image':
+                stage('เสร็จ ✓ copy ไป %d ช็อตที่ภาพเหมือนกัน (ไม่มี FCPXML)' % len(targets))
+            else:
+                stage('เสร็จ ✓ copy ไป %d ช็อตจาก %s' % (len(targets), label))
+        else:
+            stage('copy ไม่สำเร็จ — ต้องอยู่หน้า Color')
+        save_settings(dict(st, th2=itm['th'].Value, onlynew=bool(itm['onlynew'].Checked)))
+
+    def on_pickxml(ev):
+        proj, tl = current()
+        ti = tl.GetCurrentVideoItem() if tl else None
+        mpi = ti.GetMediaPoolItem() if ti else None
+        path = ''
+        try:
+            path = mpi.GetClipProperty('File Path') if mpi else ''
+        except Exception:
+            pass
+        if not path:
+            stage('คลิกช็อตใน timeline ก่อน แล้วค่อยเลือก FCPXML')
+            return
+        p = fu.RequestFile(os.path.dirname(path), '', {'FReqS_Filter': 'FCPXML (*.fcpxml)|*.fcpxml'})
+        if not p:
+            return
+        p = p.strip().strip('"')
+        if os.path.isdir(p) and os.path.isfile(os.path.join(p, 'Info.fcpxml')):
+            p = os.path.join(p, 'Info.fcpxml')
+        state['xml_pick'][norm_path(path)] = p
+        state['plans'].pop(norm_path(path), None)
+        state['src'] = None
+        state['active_key'] = None
+        itm['xmlinfo'].Text = 'FCPXML: ' + p
+        refresh_active()
+
     def refresh_active(ev=None):
         """show which group the shot under the playhead belongs to (polled)"""
         try:
@@ -650,6 +1148,30 @@ def main():
             key = (item_key(ti), col)
             if key == state.get('active_key'):
                 return
+            srcline = ''
+            try:
+                got = same_source_keys(tl, ti)
+            except Exception as e:
+                got = None
+                print('spread. same source: %s' % e)
+            if got:
+                label, how, keys = got
+                if keys is None:
+                    srcline = ('<br><span style="color:#8E8E93;">ไฟล์ต้นทาง: ไม่มี FCPXML · กดปุ่มแล้วจะเทียบภาพ</span>')
+                    itm['copysrc'].Text = 'Copy เกรดไปช็อตจากไฟล์เดียวกัน'
+                else:
+                    srcline = ('<br><span style="color:#8E8E93;">ไฟล์ต้นทาง </span><b style="color:#FFFFFF;">%s</b>'
+                               '<span style="color:#8E8E93;"> · อีก %d ช็อต</span>' % (label, len(keys)))
+                    itm['copysrc'].Text = 'Copy เกรดไปช็อตจาก %s (%d ช็อต)' % (label, len(keys))
+                if how == 'xml':
+                    plan = None
+                    for pl in state['plans'].values():
+                        if pl is not None:
+                            plan = pl
+                    if plan is not None:
+                        itm['xmlinfo'].Text = 'FCPXML: ' + plan.xml
+            else:
+                itm['copysrc'].Text = 'Copy เกรดไปช็อตจากไฟล์เดียวกัน'
             n = 0
             if col:
                 n = sum(1 for _, x in timeline_items(tl) if x.GetClipColor() == col) - 1
@@ -657,11 +1179,11 @@ def main():
                 hx = CLIP_HEX.get(col, '#8E8E93')
                 txt = ('<span style="color:#8E8E93;font-size:12px;">กำลังแก้กลุ่ม</span><br>'
                        '<span style="color:%s;font-size:18px;">●</span> <b style="color:#FFFFFF;font-size:16px;">%s</b>'
-                       '<span style="color:#8E8E93;"> · %s · อีก %d ช็อตในกลุ่ม</span>' % (hx, col, ti.GetName(), n))
+                       '<span style="color:#8E8E93;"> · %s · อีก %d ช็อตในกลุ่ม</span>' % (hx, col, ti.GetName(), n)) + srcline
                 itm['copy'].Text = 'Copy เกรดไปกลุ่ม %s (%d ช็อต)' % (col, n)
             else:
                 txt = ('<span style="color:#8E8E93;font-size:12px;">กำลังแก้</span><br>'
-                       '<b style="color:#FFFFFF;">%s</b><span style="color:#8E8E93;"> · ไม่มีกลุ่ม (ไม่มี Clip Color)</span>' % ti.GetName())
+                       '<b style="color:#FFFFFF;">%s</b><span style="color:#8E8E93;"> · ไม่มีกลุ่ม (ไม่มี Clip Color)</span>' % ti.GetName()) + srcline
                 itm['copy'].Text = 'Copy เกรดไปทั้งกลุ่ม'
             # highlight that group in the list
             if col in COLORS and state['groups']:
@@ -691,6 +1213,8 @@ def main():
     win.On.th.SliderReleased = on_slider
     win.On.tree.ItemClicked = on_tree
     win.On.copy.Clicked = on_copy
+    win.On.copysrc.Clicked = on_copysrc
+    win.On.pickxml.Clicked = on_pickxml
     timer = None
     try:  # poll the Color page selection twice a second
         timer = ui.Timer({'ID': 'poll', 'Interval': 500, 'SingleShot': False})
